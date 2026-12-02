@@ -102,7 +102,7 @@ extension FilmStock {
     }()
 
     static let all: [FilmStock] = [honey, coast, valley, pine, dusk, twilight, night, reel, sunny, cross, bypass, clear,
-                                   gold, portrait, vivid, verde, mint, slide,
+                                   gold, portrait, vivid, verde, mint, slide, peach, cream,
                                    silver, umber, noir, press]
 
     /// Built-in and custom stocks.
@@ -482,6 +482,46 @@ extension FilmStock {
         s.highlightColour = 0.8
         s.grain = 0.2; s.halation = 0.2; s.bloom = 0.15; s.softness = 0.15; s.aberration = 0.2; s.flare = 0.4
         s.vignette = 0.3
+        return s
+    }()
+
+    /// A warm drugstore print: peachy whites, teal holding in the shade, orange wood, visible grain.
+    static let peach: FilmStock = {
+        var s = FilmStock(id: "peach", name: "Peach", iso: 400,
+                          blurb: "Drugstore print. Peachy whites, warm wood and skin, teal in the shade, visible grain.")
+        s.exposureBias = 0.1
+        s.contrast = RGB(0.76, 0.71, 0.65); s.balance = RGB(0.18, 0.02, -0.10)
+        s.black = RGB(0.040, 0.045, 0.050); s.white = RGB(0.99, 0.95, 0.90)
+        s.saturation = 1.12; s.temperature = 0.3; s.tint = 0.08
+        s.hue(.red, 4, sat: 1.1)
+        s.hue(.yellow, -6, sat: 1.05)
+        s.hue(.green, -10, sat: 0.85)
+        s.hue(.cyan, 0, sat: 1.1)
+        s.hue(.blue, -10, sat: 0.9)
+        s.shadowTint = RGB(-0.008, 0.004, 0.008); s.highlightTint = RGB(0.015, -0.005, 0)
+        s.grain = 0.7; s.grainSize = 1.1; s.halation = 0.55; s.bloom = 0.35; s.softness = 0.3; s.aberration = 0.35
+        s.flare = 0.5; s.vignette = 0.2
+        return s
+    }()
+
+    /// Overexposed and creamy: bright, low contrast, faded pastels, soft lifted blacks.
+    static let cream: FilmStock = {
+        var s = FilmStock(id: "cream", name: "Cream", iso: 400,
+                          blurb: "Shot a stop over. Bright and creamy, faded pastels, soft lifted blacks.")
+        s.exposureBias = 0.5
+        s.contrast = RGB(0.52, 0.51, 0.47); s.balance = RGB(0.14, 0.07, -0.10)
+        s.black = RGB(0.10, 0.095, 0.085); s.white = RGB(0.995, 0.975, 0.86)
+        s.toe = 0.85
+        s.saturation = 0.9; s.temperature = 0.32; s.tint = 0.05
+        s.hue(.red, 2, sat: 0.95)
+        s.hue(.yellow, -4, sat: 0.95, lum: 0.04)
+        s.hue(.green, -12, sat: 0.7)
+        s.hue(.cyan, 0, sat: 0.85, lum: 0.04)
+        s.hue(.blue, -14, sat: 0.75, lum: 0.06)
+        s.hue(.magenta, 0, sat: 0.75)
+        s.highlightColour = 0.5
+        s.grain = 0.55; s.halation = 0.4; s.bloom = 0.5; s.softness = 0.4; s.aberration = 0.25; s.flare = 0.5
+        s.vignette = 0.12
         return s
     }()
 

@@ -158,6 +158,9 @@ struct DevelopResult {
     let options: DevelopOptions
     /// Normalised depth map (8-bit grey PNG, near = white), when the capture had one.
     var depth: Data? = nil
+    /// Portraits: what goes to Photos instead of the JPEG — an unblurred HEIC with the depth, so Photos' Portrait
+    /// controls work on it. nil when it couldn't be made (no depth, cropped framing).
+    var photosCopy: Data? = nil
 }
 
 extension DevelopOptions {

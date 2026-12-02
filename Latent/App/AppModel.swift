@@ -86,6 +86,7 @@ final class AppModel {
         updateSensors()
         photosSync.refresh()
         Task { await recoverLostPrints() }      // then updates Photos too
+        Task { await importDebugFiles() }
         orientation.start()
         // Build the look tables in the background so the first frame on each stock develops quickly.
         let stocks = prefs.visibleStocks
@@ -223,7 +224,10 @@ final class AppModel {
             guard saveToPhotos else { return }
             let recipe = (try? JSONEncoder().encode(result.options)) ?? Data()
             do {
-                let id = try await PhotoLibrary.create(print: result.jpeg, original: original, recipe: recipe, location: fix, date: result.options.date)
+                // A portrait goes in as its Photos copy (Photos can then re-focus and re-blur it) unless the
+                // original is being kept, which is already a portrait underneath the print.
+                let print = original == nil ? (result.photosCopy ?? result.jpeg) : result.jpeg
+                let id = try await PhotoLibrary.create(print: print, original: original, recipe: recipe, location: fix, date: result.options.date)
                 roll.setPhotosID(id, for: item)
             } catch {
                 show("Saved on the roll, but not to Photos: \(error.localizedDescription)")
@@ -521,6 +525,22 @@ final class AppModel {
 
     /// Frames whose print a re-develop deleted by mistake (fixed bug) are re-made from their negatives, on the stock
     /// saved with the frame or else the current one, so they come back on the roll and in Photos.
+    /// Test files copied into Documents/Debug/import from a Mac go straight to Photos (then are removed), to check
+    /// how Photos treats a file — e.g. which Portrait files it lets you re-focus.
+    func importDebugFiles() async {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Debug/import")
+        let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension.lowercased() == "heic" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard !files.isEmpty else { return }
+        var n = 0
+        for f in files {
+            guard let data = try? Data(contentsOf: f) else { continue }
+            if (try? await PhotoLibrary.create(print: data, original: nil, recipe: Data(), location: nil, date: Date())) != nil { n += 1 }
+            try? FileManager.default.removeItem(at: f)
+        }
+        show("Added \(n) test photo\(n == 1 ? "" : "s") to Photos")
+    }
+
     func recoverLostPrints() async {
         var recovered = 0
         for (base, date) in roll.printlessNegatives() {

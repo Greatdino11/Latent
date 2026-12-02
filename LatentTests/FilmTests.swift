@@ -961,3 +961,95 @@ final class AppFlowTests: XCTestCase {
         XCTAssertFalse(model.captureBusy)
     }
 }
+
+import AVFoundation
+import ImageIO
+import UniformTypeIdentifiers
+
+final class PortraitExportTests: XCTestCase {
+    /// A capture like the Camera's: a sideways HEIC (EXIF orientation 6) with a disparity map stored sideways too.
+    private func capture(width: Int = 400, height: Int = 300) throws -> Data {
+        let ctx = CIContext()
+        let picture = CIImage(color: CIColor(red: 0.4, green: 0.5, blue: 0.6)).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+        let cg = try XCTUnwrap(ctx.createCGImage(picture, from: picture.extent))
+        let (dw, dh) = (width / 4, height / 4)
+        var values = [Float16](repeating: 0, count: dw * dh)
+        for y in 0..<dh { for x in 0..<dw { values[y * dw + x] = Float16(0.2 + Double(x) / Double(dw)) } }  // nearer to the right
+        let desc: [String: Any] = ["Width": dw, "Height": dh, "BytesPerRow": dw * 2, "PixelFormat": kCVPixelFormatType_DisparityFloat16]
+        let meta = CGImageMetadataCreateMutable()
+        CGImageMetadataRegisterNamespaceForPrefix(meta, "http://ns.apple.com/depthData/1.0/" as CFString, "depthData" as CFString, nil)
+        CGImageMetadataSetValueWithPath(meta, nil, "depthData:Accuracy" as CFString, "relative" as CFString)
+        CGImageMetadataSetValueWithPath(meta, nil, "depthData:Filtered" as CFString, "True" as CFString)
+        CGImageMetadataSetValueWithPath(meta, nil, "depthData:Quality" as CFString, "high" as CFString)
+        // The Camera's Portrait settings, which Photos needs for its Portrait editing.
+        CGImageMetadataRegisterNamespaceForPrefix(meta, "http://ns.apple.com/depthBlurEffect/1.0/" as CFString, "depthBlurEffect" as CFString, nil)
+        CGImageMetadataSetValueWithPath(meta, nil, "depthBlurEffect:SimulatedAperture" as CFString, "2.800000" as CFString)
+        let info: [String: Any] = [kCGImageAuxiliaryDataInfoData as String: Data(bytes: values, count: values.count * 2),
+                                   kCGImageAuxiliaryDataInfoDataDescription as String: desc,
+                                   kCGImageAuxiliaryDataInfoMetadata as String: meta]
+        let out = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(out, UTType.heic.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cg, [kCGImagePropertyOrientation as String: 6,
+                                              kCGImagePropertyExifDictionary as String: [kCGImagePropertyExifLensModel as String: "Test lens"]] as CFDictionary)
+        CGImageDestinationAddAuxiliaryDataInfo(dest, kCGImageAuxiliaryDataTypeDisparity, info as CFDictionary)
+        // The simulator has no HEVC still-image encoder; these run on a Mac or a phone.
+        guard CGImageDestinationFinalize(dest) else { throw XCTSkip("No HEIC encoder here") }
+        return out as Data
+    }
+
+    private func print(width: Int, height: Int) throws -> CGImage {
+        let img = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+        return try XCTUnwrap(CIContext().createCGImage(img, from: img.extent))
+    }
+
+    func testPortraitCopyCarriesDepthAndPortraitMarking() throws {
+        // The print is upright (300 × 400) like Latent's; the capture is stored sideways (400 × 300, orientation 6).
+        let shot = try capture(), upright = try print(width: 300, height: 400)
+        let heic = try XCTUnwrap(PortraitExport.heic(print: upright, capture: shot))
+        let src = try XCTUnwrap(CGImageSourceCreateWithData(heic as CFData, nil))
+        let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any])
+        XCTAssertEqual(props[kCGImagePropertyOrientation as String] as? Int, 1)
+        let exif = try XCTUnwrap(props[kCGImagePropertyExifDictionary as String] as? [String: Any])
+        XCTAssertEqual(exif[kCGImagePropertyExifCustomRendered as String] as? Int, PortraitExport.portraitRendered)
+        XCTAssertEqual(exif[kCGImagePropertyExifLensModel as String] as? String, "Test lens", "camera metadata is kept")
+        let info = try XCTUnwrap(CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeDisparity) as? [AnyHashable: Any])
+        let depth = try AVDepthData(fromDictionaryRepresentation: info)
+        // Its own IDs, different every time (Photos won't re-focus a portrait without them, or with a shared one).
+        let maker = try XCTUnwrap(props[kCGImagePropertyMakerAppleDictionary as String] as? [String: Any])
+        let id = try XCTUnwrap(maker[PortraitExport.imageUniqueID] as? String)
+        XCTAssertNotNil(maker[PortraitExport.contentID] as? String)
+        let again = try XCTUnwrap(PortraitExport.heic(print: upright, capture: shot))
+        let props2 = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(CGImageSourceCreateWithData(again as CFData, nil)!, 0, nil) as? [String: Any])
+        XCTAssertNotEqual((props2[kCGImagePropertyMakerAppleDictionary as String] as? [String: Any])?[PortraitExport.imageUniqueID] as? String, id)
+        let auxMeta = try XCTUnwrap(info[kCGImageAuxiliaryDataInfoMetadata]) as! CGImageMetadata
+        XCTAssertEqual(CGImageMetadataCopyStringValueWithPath(auxMeta, nil, "depthBlurEffect:SimulatedAperture" as CFString) as String?,
+                       "2.800000", "Portrait settings travel with the depth")
+        // Turned upright with the print: now taller than wide.
+        XCTAssertGreaterThan(CVPixelBufferGetHeight(depth.depthDataMap), CVPixelBufferGetWidth(depth.depthDataMap))
+    }
+
+    func testNoPortraitCopyWhenFramingDiffers() throws {
+        // A square crop no longer lines up with the depth map: fall back to the normal JPEG.
+        let shot = try capture(), square = try print(width: 300, height: 300)
+        XCTAssertNil(PortraitExport.heic(print: square, capture: shot))
+    }
+
+    func testCroppedPrintGetsCroppedDepth() throws {
+        let shot = try capture(), cropped = try print(width: 300, height: 200)
+        // The middle band of the upright frame: full width, half height.
+        let heic = try XCTUnwrap(PortraitExport.heic(print: cropped, capture: shot, crop: CGRect(x: 0, y: 0.25, width: 1, height: 0.5)))
+        let src = try XCTUnwrap(CGImageSourceCreateWithData(heic as CFData, nil))
+        let info = try XCTUnwrap(CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeDisparity) as? [AnyHashable: Any])
+        let map = try AVDepthData(fromDictionaryRepresentation: info).depthDataMap
+        let ratio = Double(CVPixelBufferGetWidth(map)) / Double(CVPixelBufferGetHeight(map))
+        XCTAssertEqual(ratio, 1.5, accuracy: 0.05)
+    }
+
+    func testNoPortraitCopyWithoutDepth() throws {
+        let img = CIImage(color: .blue).cropped(to: CGRect(x: 0, y: 0, width: 40, height: 30))
+        guard let data = CIContext().heifRepresentation(of: img, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!) else {
+            throw XCTSkip("No HEIC encoder here")
+        }
+        XCTAssertNil(PortraitExport.heic(print: try print(width: 40, height: 30), capture: data))
+    }
+}

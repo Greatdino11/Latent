@@ -49,11 +49,24 @@ actor Darkroom {
             negativeResult = Result { try ctx.heif10Representation(of: toStore, colorSpace: p3, options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.97]) }
         }
         let jpeg = try print(scene, stock: stock, options: options, metadata: frame.metadata, depth: depth?.image, clock: &clock)
+        // A portrait also gets a Photos copy Photos can re-focus: the same print without Latent's blur or border,
+        // carrying the capture's depth, so Photos' own Portrait controls work on it.
+        var photosCopy: Data?
+        if options.portraitLens != nil, depth != nil, case .processed(let data) = frame.source {
+            var plain = options
+            // Uncropped too: Photos only lets you re-focus a portrait that shows the whole frame (it turns re-focus
+            // off for any crop, even with the depth cut to match). The roll keeps the crop; Photos can crop again.
+            plain.portraitLens = nil; plain.frame = .none; plain.aspect = nil; plain.cropShift = nil
+            if let cg = try? printImage(scene, stock: stock, options: plain, clock: &clock) {
+                photosCopy = PortraitExport.heic(print: cg, capture: data)
+            }
+            clock.lap("portrait copy")
+        }
         negativeDone.wait()
         let negative = try negativeResult.get()
         clock.lap("negative (overlapped)")
         clock.done()
-        return DevelopResult(jpeg: jpeg, negative: negative, options: options, depth: depth?.png)
+        return DevelopResult(jpeg: jpeg, negative: negative, options: options, depth: depth?.png, photosCopy: photosCopy)
     }
 
     /// One pano shot, decoded to scene light and held in memory until the panorama is stitched. Scaled so five fit
@@ -111,6 +124,15 @@ actor Darkroom {
 
     private func print(_ scene: CIImage, stock: FilmStock, options: DevelopOptions, metadata: [String: Any],
                        depth: CIImage? = nil, clock: inout Stopwatch) throws -> Data {
+        let finished = try printImage(scene, stock: stock, options: options, depth: depth, clock: &clock)
+        let jpeg = try JPEGEncoder.encode(finished, metadata: metadata)
+        clock.lap("jpeg")
+        return jpeg
+    }
+
+    /// The finished print as pixels (film, then border, date stamp and dust).
+    private func printImage(_ scene: CIImage, stock: FilmStock, options: DevelopOptions, depth: CIImage? = nil,
+                            clock: inout Stopwatch) throws -> CGImage {
         let strength = min(1, max(0, options.strength ?? 1))
         let cube = mixedCube(stock, strength: strength, expandSDR: !options.sceneReferred)
         let effective = stock.scaled(by: strength)
@@ -125,9 +147,8 @@ actor Darkroom {
         }
         clock.lap("render")
         let finished = Finisher.finish(cg, stock: stock, options: options, context: context)
-        let jpeg = try JPEGEncoder.encode(finished, metadata: metadata)
-        clock.lap("finish+jpeg")
-        return jpeg
+        clock.lap("finish")
+        return finished
     }
 
     /// Two negatives on one frame, like winding the film back: each at half exposure, added in scene light, the
