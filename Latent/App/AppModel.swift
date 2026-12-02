@@ -87,6 +87,8 @@ final class AppModel {
         photosSync.refresh()
         Task { await recoverLostPrints() }      // then updates Photos too
         Task { await importDebugFiles() }
+        let styles = prefs.stylesInPhotos
+        Task { await Darkroom.shared.setStylesInPhotos(styles) }
         orientation.start()
         // Build the look tables in the background so the first frame on each stock develops quickly.
         let stocks = prefs.visibleStocks
@@ -224,8 +226,8 @@ final class AppModel {
             guard saveToPhotos else { return }
             let recipe = (try? JSONEncoder().encode(result.options)) ?? Data()
             do {
-                // A portrait goes in as its Photos copy (Photos can then re-focus and re-blur it) unless the
-                // original is being kept, which is already a portrait underneath the print.
+                // The Photos copy (Styles can be changed in Photos; a portrait can be re-focused) unless the
+                // original is being kept underneath the print.
                 let print = original == nil ? (result.photosCopy ?? result.jpeg) : result.jpeg
                 let id = try await PhotoLibrary.create(print: print, original: original, recipe: recipe, location: fix, date: result.options.date)
                 roll.setPhotosID(id, for: item)

@@ -12,6 +12,9 @@ actor Darkroom {
     private var cubes: [String: Data] = [:]
     private var cubeOrder: [String] = []
     private let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+    /// Photos copies carry the Photographic Styles package, so their Style can be changed in Photos.
+    private(set) var stylesInPhotos = true
+    func setStylesInPhotos(_ on: Bool) { stylesInPhotos = on }
     private let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
     private let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
 
@@ -48,19 +51,26 @@ actor Darkroom {
         DispatchQueue.global(qos: .userInitiated).async(group: negativeDone) {
             negativeResult = Result { try ctx.heif10Representation(of: toStore, colorSpace: p3, options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.97]) }
         }
-        let jpeg = try print(scene, stock: stock, options: options, metadata: frame.metadata, depth: depth?.image, clock: &clock)
-        // A portrait also gets a Photos copy Photos can re-focus: the same print without Latent's blur or border,
-        // carrying the capture's depth, so Photos' own Portrait controls work on it.
+        let printed = try printImage(scene, stock: stock, options: options, depth: depth?.image, clock: &clock)
+        let jpeg = try JPEGEncoder.encode(printed, metadata: frame.metadata)
+        clock.lap("jpeg")
         var photosCopy: Data?
         if options.portraitLens != nil, depth != nil, case .processed(let data) = frame.source {
+            // A portrait's Photos copy Photos can re-focus: the same print without Latent's blur or border, carrying
+            // the capture's depth, so Photos' own Portrait controls work on it. Uncropped too: Photos only lets you
+            // re-focus a portrait that shows the whole frame. The roll keeps the crop; Photos can crop again.
             var plain = options
-            // Uncropped too: Photos only lets you re-focus a portrait that shows the whole frame (it turns re-focus
-            // off for any crop, even with the depth cut to match). The roll keeps the crop; Photos can crop again.
             plain.portraitLens = nil; plain.frame = .none; plain.aspect = nil; plain.cropShift = nil
             if let cg = try? printImage(scene, stock: stock, options: plain, clock: &clock) {
-                photosCopy = PortraitExport.heic(print: cg, capture: data)
+                let styles = stylesInPhotos ? StylesExport.makerApple : [:]
+                photosCopy = PortraitExport.heic(print: cg, capture: data, makerApple: styles)
+                if stylesInPhotos, let copy = photosCopy { photosCopy = StylesExport.attach(to: copy, print: cg, context: context) ?? copy }
             }
             clock.lap("portrait copy")
+        } else if stylesInPhotos {
+            // Any other frame: the print itself, as a HEIC Photos lets you change the Photographic Style of.
+            photosCopy = StylesExport.heic(print: printed, metadata: frame.metadata, context: context)
+            clock.lap("styles copy")
         }
         negativeDone.wait()
         let negative = try negativeResult.get()

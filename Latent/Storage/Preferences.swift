@@ -36,6 +36,8 @@ final class Preferences {
     var blurAmount: Double { didSet { d.set(blurAmount, forKey: "blurAmount") } }
     var saveToPhotos: Bool { didSet { d.set(saveToPhotos, forKey: "saveToPhotos") } }
     var saveOriginal: Bool { didSet { d.set(saveOriginal, forKey: "saveOriginal") } }
+    /// Photos copies carry Apple's Photographic Styles package, so their Style can be changed in Photos.
+    var stylesInPhotos: Bool { didSet { d.set(stylesInPhotos, forKey: "stylesInPhotos") } }
     var showGrid: Bool { didSet { d.set(showGrid, forKey: "grid") } }
     var showLevel: Bool { didSet { d.set(showLevel, forKey: "level") } }
     var showMeter: Bool { didSet { d.set(showMeter, forKey: "meter") } }
@@ -65,7 +67,7 @@ final class Preferences {
         d.register(defaults: [
             "selectedStock": FilmStock.randomID, "aspect": AspectRatio.r3x2.rawValue, "grain": 1.0,
             "halation": true, "flareAmount": 0.6, "dateStamp": false, "frame": FrameStyle.none.rawValue, "lightLeak": 0.0, "dust": false, "hires": false, "zero": false, "shutter": 0.0, "trails": true, "crisp": false, "expired": 0.0, "portraitLens": PortraitLens.classic.rawValue, "blurAmount": 0.6,
-            "saveToPhotos": true, "saveOriginal": false, "grid": false, "level": true, "meter": true,
+            "saveToPhotos": true, "saveOriginal": false, "stylesInPhotos": true, "grid": false, "level": true, "meter": true,
             "saveLocation": false, "haptics": true, "advanceSound": false, "bigReveal": false,
         ])
         selectedStockID = d.string(forKey: "selectedStock") ?? FilmStock.randomID
@@ -91,6 +93,7 @@ final class Preferences {
         blurAmount = d.double(forKey: "blurAmount")
         saveToPhotos = d.bool(forKey: "saveToPhotos")
         saveOriginal = d.bool(forKey: "saveOriginal")
+        stylesInPhotos = d.bool(forKey: "stylesInPhotos")
         showGrid = d.bool(forKey: "grid")
         showLevel = d.bool(forKey: "level")
         showMeter = d.bool(forKey: "meter")
