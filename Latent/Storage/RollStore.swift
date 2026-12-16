@@ -2,6 +2,7 @@ import CoreLocation
 import Foundation
 import ImageIO
 import Photos
+import UniformTypeIdentifiers
 import UIKit
 
 /// One frame on the roll. Files in Documents/Roll, sharing the base name (capture time in ms):
@@ -408,6 +409,37 @@ enum PhotoLibrary {
             for (asset, output, _) in prepared { PHAssetChangeRequest(for: asset).contentEditingOutput = output }
         }
         return (prepared.map(\.2), missing)
+    }
+
+    /// The original underneath a photo Latent saved with "Keep the original underneath": the RAW or HEIC that was
+    /// developed, not the print shown on top. nil for any other photo (including Latent prints saved on their own,
+    /// whose negative isn't in the library).
+    static func latentOriginal(id: String) async -> (data: Data, isRAW: Bool, type: String)? {
+        let fetch = PHFetchOptions(); fetch.includeHiddenAssets = true
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: fetch).firstObject else { return nil }
+        // Is the current look Latent's own edit?
+        let ours: Bool = await withCheckedContinuation { cont in
+            let options = PHContentEditingInputRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.canHandleAdjustmentData = { $0.formatIdentifier == formatID }
+            asset.requestContentEditingInput(with: options) { input, _ in
+                cont.resume(returning: input?.adjustmentData?.formatIdentifier == formatID)
+            }
+        }
+        guard ours else { return nil }
+        let resources = PHAssetResource.assetResources(for: asset)
+        let raw = resources.first { $0.type == .alternatePhoto && (UTType($0.uniformTypeIdentifier)?.conforms(to: .rawImage) ?? false) }
+        guard let original = raw ?? resources.first(where: { $0.type == .photo }) else { return nil }
+        let options = PHAssetResourceRequestOptions(); options.isNetworkAccessAllowed = true
+        var data = Data()
+        let ok: Bool = await withCheckedContinuation { cont in
+            PHAssetResourceManager.default().requestData(for: original, options: options) { data.append($0) } completionHandler: {
+                cont.resume(returning: $0 == nil)
+            }
+        }
+        guard ok, !data.isEmpty else { return nil }
+        let type = original.uniformTypeIdentifier
+        return (data, UTType(type)?.conforms(to: .rawImage) ?? false, type)
     }
 
     static func exists(_ id: String) -> Bool {

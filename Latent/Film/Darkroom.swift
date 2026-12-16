@@ -30,6 +30,7 @@ actor Darkroom {
         clock.lap("decode")
         options.sceneReferred = sceneReferred
         if frame.flashFired { options.flashFired = true }
+        if options.lightCast == nil { options.lightCast = lightCast(of: frame) }
         if frame.singleFrame { options.processZero = true }
         if options.iso == nil, let exif = frame.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any],
            let iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue { options.iso = iso }
@@ -114,6 +115,32 @@ actor Darkroom {
         defer { clock.done() }
         let depthImage = depth.flatMap { CIImage(data: $0, options: [.colorSpace: NSNull()]) }
         return try print(scene, stock: stock, options: options, metadata: metadata, depth: depthImage, clock: &clock)
+    }
+
+    /// RAW frames: per-channel gains from the camera's white balance back to daylight (5500 K), measured on a tiny
+    /// decode both ways. Daylight film sees the light's real colour; physical stocks use this to put it back.
+    private func lightCast(of frame: CapturedFrame) -> [Double]? {
+        guard case .raw(let data, let hint) = frame.source else { return nil }
+        func average(daylight: Bool) -> [Double]? {
+            guard let raw = CIRAWFilter(imageData: data, identifierHint: hint) else { return nil }
+            raw.scaleFactor = Float(min(1, 256 / max(raw.nativeSize.width, raw.nativeSize.height)))
+            raw.boostAmount = 0
+            if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
+            if daylight { raw.neutralTemperature = 5500; raw.neutralTint = 0 }
+            guard let img = raw.outputImage else { return nil }
+            let f = CIFilter.areaAverage(); f.inputImage = img; f.extent = img.extent
+            guard let out = f.outputImage else { return nil }
+            var px = [Float](repeating: 0, count: 4)
+            context.render(out, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBAf,
+                           colorSpace: linear)
+            return px.prefix(3).map(Double.init)
+        }
+        guard let shot = average(daylight: false), let day = average(daylight: true),
+              shot.allSatisfy({ $0 > 1e-5 }) else { return nil }
+        let gains = (0..<3).map { day[$0] / shot[$0] }
+        let mean = gains.reduce(0, +) / 3                         // colour only: exposure stays the camera's
+        let cast = gains.map { $0 / mean }
+        return cast.allSatisfy({ $0.isFinite && $0 > 0.2 && $0 < 5 }) ? cast : nil
     }
 
     /// Where auto-focus would put a frame's focus, from its stored depth map.

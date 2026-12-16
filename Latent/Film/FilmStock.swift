@@ -54,6 +54,10 @@ struct FilmStock: Identifiable, Hashable {
     var flare = 0.5           // ghosting from bright point sources
     var vignette = 0.25
 
+    /// A stock simulated from its physics (PhysicalFilm, by resource name) instead of the curves above. The curves
+    /// still describe it for chips and previews.
+    var physical: String? = nil
+
     var isMonochrome: Bool { mono != nil }
     var displayName: String { "\(name) \(iso)" }
 
@@ -102,7 +106,7 @@ extension FilmStock {
     }()
 
     static let all: [FilmStock] = [honey, coast, valley, pine, dusk, twilight, night, reel, sunny, cross, bypass, clear,
-                                   gold, portrait, vivid, verde, mint, slide, peach, cream,
+                                   gold, physicalGold, portrait, vivid, verde, mint, slide, peach, cream,
                                    silver, umber, noir, press]
 
     /// Built-in and custom stocks.
@@ -384,6 +388,21 @@ extension FilmStock {
         s.highlightTint = RGB(0.02, 0.01, -0.02)
         s.grain = 0.6; s.halation = 0.6; s.bloom = 0.35; s.softness = 0.35; s.aberration = 0.4; s.flare = 0.55
         s.vignette = 0.28
+        return s
+    }()
+
+    /// Kodak Gold 200 simulated from its physics: the film's measured spectral sensitivities, curves and dyes,
+    /// development with interlayer and edge effects, grain from the dye, halation, printed on Kodak Endura paper
+    /// from its own datasheet (see PhysicalFilm and tools/film). The curves here only describe it for previews.
+    static let physicalGold: FilmStock = {
+        var s = gold.with(\.id, "gold-physical")
+        s.name = "Physical Gold"
+        s.blurb = "Kodak Gold 200 simulated from Kodak's own data, developed and lab-scanned, checked against real negatives."
+        s.physical = "gold200"
+        s.exposureBias = 0
+        s.grain = 0; s.halation = 0                        // the physics makes both
+        // the model already has the lens's veiling flare and blur: a glow or softening on top only hazes the scan
+        s.bloom = 0; s.softness = 0; s.aberration = 0.3; s.flare = 0.5; s.vignette = 0.18
         return s
     }()
 

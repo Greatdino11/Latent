@@ -322,7 +322,7 @@ final class AppModel {
 
     /// Develops photos picked from the library (RAW or regular) on the current stock, keeping their full frame.
     func importPhotos(_ picks: [PhotosPickerItem]) async {
-        var done = 0, failed = 0
+        var done = 0, failed = 0, printsOnly = 0
         // Load the next photo from the library while the current one develops (one ahead, to bound memory).
         func load(_ i: Int) -> Task<ImportedPhoto?, Error>? {
             i < picks.count ? Task { try await picks[i].loadTransferable(type: ImportedPhoto.self) } : nil
@@ -335,14 +335,30 @@ final class AppModel {
             let current = next
             next = load(i + 1)
             do {
-                guard let photo = try await current?.value else { failed += 1; continue }
+                // A photo Latent saved with its original underneath: Photos hands over the print on top, so develop
+                // the original instead of putting film on film.
+                var photo = try await current?.value
+                var rawType = pick.supportedContentTypes.first { $0.conforms(to: .rawImage) }?.identifier
+                var recovered = false
+                if let id = pick.itemIdentifier, let original = await PhotoLibrary.latentOriginal(id: id) {
+                    photo = ImportedPhoto(data: original.data, isRAW: original.isRAW)
+                    rawType = original.isRAW ? original.type : nil
+                    recovered = true
+                }
+                guard let photo else { failed += 1; continue }
                 let stock = prefs.resolveStock()
                 let metadata = JPEGEncoder.metadata(of: photo.data)
+                let software = (metadata[kCGImagePropertyTIFFDictionary as String] as? [String: Any])?[kCGImagePropertyTIFFSoftware as String] as? String
+                if !recovered, software == "Latent" { printsOnly += 1 }
                 var options = currentOptions(for: stock)
-                options.aspect = nil
+                // Phone-shaped (4:3) photos go into a 35 mm 3:2 frame; squares, wides and panoramas keep theirs.
+                // The negative keeps the whole picture, so re-developing can still change the frame.
+                let w = (metadata[kCGImagePropertyPixelWidth as String] as? NSNumber)?.doubleValue ?? 0
+                let h = (metadata[kCGImagePropertyPixelHeight as String] as? NSNumber)?.doubleValue ?? 0
+                let ratio = max(w, h) / max(1, min(w, h))
+                options.aspect = ratio > 1.25 && ratio < 1.45 ? .r3x2 : nil
                 options.exposure = 0
                 options.date = Self.captureDate(metadata) ?? Date()   // date stamp shows when it was taken
-                let rawType = pick.supportedContentTypes.first { $0.conforms(to: .rawImage) }?.identifier
                 let frame = CapturedFrame(source: photo.isRAW ? .raw(photo.data, hint: rawType) : .processed(photo.data), metadata: metadata)
                 let result = try await Darkroom.shared.develop(frame, stock: stock, options: options)
                 lastDeveloped = try roll.add(result, stock: stock, filedAt: Date())   // newest on the roll
@@ -353,6 +369,10 @@ final class AppModel {
         }
         let noun = done == 1 ? "photo" : "photos"
         importStatus = failed == 0 ? "Imported \(done) \(noun)" : "Imported \(done) \(noun), \(failed) couldn't be read"
+        // A Latent print saved without its original has no negative left to develop: say why it has film twice.
+        if printsOnly > 0 {
+            show("\(printsOnly) of these \(printsOnly == 1 ? "was a Latent print" : "were Latent prints") saved without the original, so \(printsOnly == 1 ? "it was" : "they were") developed again on top of the print.")
+        }
     }
 
     /// When a photo was taken, from its EXIF (DateTimeOriginal + offset).

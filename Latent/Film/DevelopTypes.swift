@@ -76,6 +76,9 @@ struct DevelopOptions: Codable {
     var pushPull: Double? = nil
     /// How strongly the stock's look is applied: 0 = neutral print, 1 = full look.
     var strength: Double? = nil
+    /// RAW frames: per-channel gains that undo the camera's white balance back to daylight (what daylight film
+    /// would have seen). Used by physical stocks; nil for processed sources.
+    var lightCast: [Double]? = nil
     /// The camera's flash fired for this frame.
     var flashFired: Bool? = nil
     /// How the negative file is encoded (see `NegativeCodec`); nil = the original 1/8-exposure format.

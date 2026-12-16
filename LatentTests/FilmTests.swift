@@ -1053,3 +1053,68 @@ final class PortraitExportTests: XCTestCase {
         XCTAssertNil(PortraitExport.heic(print: try print(width: 40, height: 30), capture: data))
     }
 }
+
+final class PhysicalFilmTests: XCTestCase {
+    private let lin = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+    private var film: PhysicalFilm { get throws { try XCTUnwrap(PhysicalFilm.load("gold200", bundle: Bundle(for: AppModel.self))) } }
+
+    private func develop(_ rgb: [Double], lab: Bool = false, grain: Double = 0) throws -> [Float] {
+        let ctx = CIContext(options: [.workingColorSpace: lin])
+        let patch = CIImage(color: CIColor(red: rgb[0], green: rgb[1], blue: rgb[2], alpha: 1, colorSpace: lin)!)
+            .cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))
+        let out = try film.develop(patch, micronsPerPixel: 30, grain: grain, seed: 7, context: ctx, labCorrection: lab,
+                                   autoLevel: false)
+        var v = [Float](repeating: 0, count: 4)
+        ctx.render(out, toBitmap: &v, rowBytes: 16, bounds: CGRect(x: 32, y: 32, width: 1, height: 1), format: .RGBAf, colorSpace: lin)
+        return v
+    }
+
+    /// The GPU path matches the physical model (tools/film) on the patches baked into gold200.json.
+    func testMatchesTheModel() throws {
+        for t in try film.c.tests {
+            let v = try develop(t.scene)
+            for k in 0..<3 { XCTAssertEqual(Double(v[k]), t.print[k], accuracy: 0.03, "scene \(t.scene) channel \(k)") }
+        }
+    }
+
+    func testGreyCardPrintsNeutral() throws {
+        let v = try develop([0.18, 0.18, 0.18], lab: true)
+        XCTAssertEqual(Double(v[0]), 0.2, accuracy: 0.02); XCTAssertEqual(Double(v[1]), 0.2, accuracy: 0.02)
+        XCTAssertEqual(Double(v[2]), 0.2, accuracy: 0.02)
+        XCTAssertEqual(v[3], 1, accuracy: 0.001, "opaque")
+    }
+
+    func testGrainVariesButAveragesOut() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin])
+        let patch = CIImage(color: CIColor(red: 0.18, green: 0.18, blue: 0.18, alpha: 1, colorSpace: lin)!)
+            .cropped(to: CGRect(x: 0, y: 0, width: 128, height: 128))
+        let out = try film.develop(patch, micronsPerPixel: 10, grain: 1, seed: 3, context: ctx, labCorrection: false,
+                                   autoLevel: false)
+        var px = [Float](repeating: 0, count: 128 * 128 * 4)
+        ctx.render(out, toBitmap: &px, rowBytes: 128 * 16, bounds: CGRect(x: 0, y: 0, width: 128, height: 128), format: .RGBAf, colorSpace: lin)
+        let g = stride(from: 1, to: px.count, by: 4).map { Double(px[$0]) }
+        let mean = g.reduce(0, +) / Double(g.count)
+        let sd = (g.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / Double(g.count)).squareRoot()
+        XCTAssertEqual(mean, 0.2, accuracy: 0.03, "grain doesn't shift the tone")
+        XCTAssertGreaterThan(sd, 0.003, "there is grain"); XCTAssertLessThan(sd, 0.05, "but not snow")
+    }
+
+    func testLabCorrectionLeavesNeutralsAlone() throws {
+        let f = try film.labFiltration(logH: Array(repeating: [Float(-1.14), -1.14, -1.14, 1], count: 400).flatMap { $0 }, count: 400)
+        for v in f { XCTAssertEqual(v, 0, accuracy: 0.001) }
+    }
+
+    func testPhysicalStockIsListed() {
+        XCTAssertNotNil(FilmStock.builtIn(id: "gold-physical")?.physical)
+    }
+}
+
+extension PhysicalFilmTests {
+    /// A camera frame with a few non-finite pixels mustn't crash the lab correction (it did on the phone).
+    func testLabCorrectionIgnoresNonFinitePixels() throws {
+        var px: [Float] = Array(repeating: [Float(-1.0), -1.2, -1.1, 1], count: 400).flatMap { $0 }
+        px[0] = .nan; px[5] = .infinity; px[10] = -.infinity
+        let f = try film.labFiltration(logH: px, count: 400)
+        XCTAssertTrue(f.allSatisfy(\.isFinite))
+    }
+}

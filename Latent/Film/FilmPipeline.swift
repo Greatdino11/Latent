@@ -11,6 +11,12 @@ enum FilmPipeline {
         let extent = img.extent
         let short = min(extent.width, extent.height)
 
+        // 0. Process Zero frames keep the sensor's raw noise, and its colour turns to a purple floor in deep shadow
+        // (strongest in the corners). A physical film takes that out first: film has no such floor.
+        if options.processZero == true, let name = stock.physical, let film = PhysicalFilm.load(name) {
+            img = film.neutralBlackFloor(img, context: context)
+        }
+
         // 1. Exposure (scene-linear): capture compensation, stock bias, and any push/pull chosen afterwards.
         let ev = options.exposure + stock.exposureBias + (options.pushPull ?? 0) + labEV
         if ev != 0 { img = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: ev]) }
@@ -31,6 +37,61 @@ enum FilmPipeline {
 
         let exposedScene = img
 
+        // A physical stock develops and prints the scene itself (its own halation and grain included).
+        if let name = stock.physical, let film = PhysicalFilm.load(name) {
+            // Finished (SDR) sources: their mid-grey sits a little above the scene's 0.18.
+            let source = options.sceneReferred ? img : img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -0.32])
+            // Slider 1 is the film's real (measured) grain; above it the grain climbs faster, to 4× at the top, like
+            // pushed or expired film, since real grain is subtle on a whole 12 MP frame.
+            let slider = options.grainAmount
+            let grainUser = (slider <= 1 ? slider : 1 + 3 * (slider - 1))
+                * (options.processZero == true ? 0.75 : 1) * (1 + 0.8 * (options.expired ?? 0))
+            // The light's own colour: RAW frames carry how far the camera's white balance moved them from daylight,
+            // and daylight film sees the light as it was (the lab's correction then takes out only part of it).
+            var lit = source
+            if let cast = options.lightCast, cast.count == 3, cast.allSatisfy({ $0.isFinite && $0 > 0.1 && $0 < 10 }) {
+                lit = lit.applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: cast[0], y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: cast[1], z: 0, w: 0),
+                    "inputBVector": CIVector(x: 0, y: 0, z: cast[2], w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+            }
+            // The lens's vignette darkens the light reaching the film, so a bright sky in the corners still
+            // overexposes and clips like a real scan (applied to the print, it would grey the whites).
+            let vignette = stock.vignette + (options.flashFired == true ? 0.3 : 0)
+            if vignette > 0 { lit = Self.vignette(lit, intensity: vignette * 1.07, extent: extent) }
+            // Colour fringing and flare ghosts are the lens's too: on the film they meet its toe, the lab's colour
+            // correction and auto-black like any light (on the print, flare would tint the blacks and fringing would
+            // split the grain into coloured specks).
+            if stock.aberration > 0 {
+                lit = aberration(lit, amount: 0.0012 * stock.aberration * (options.crisp == true ? 0.5 : 1), extent: extent)
+            }
+            if options.flareStrength > 0, stock.flare > 0,
+               let hot = highlightMask(exposedScene, threshold: options.sceneReferred ? 2.5 : 0.93, extent: extent) {
+                lit = flare(lit, mask: hot, amount: options.flareStrength, sceneReferred: options.sceneReferred, stock: stock,
+                            extent: extent, short: short, context: context)
+            }
+            // Developed, then scanned: Latent's lab scanner choice picks the scanner (none: a plain scan).
+            let style = options.scanner?.rawValue ?? "plain"
+            var printed = film.develop(lit, micronsPerPixel: 36000 / Double(max(extent.width, extent.height)),
+                                       grain: grainUser * grainLightFactor(iso: options.iso), seed: options.seed, context: context,
+                                       style: style, chromaNoisePixels: chromaNoisePixels(iso: options.iso, sceneReferred: options.sceneReferred))
+            // Partial strength: blend toward the plain print (the cube is mostly neutral then).
+            let strength = min(1, max(0, options.strength ?? 1))
+            if strength < 0.999 {
+                let plain = CIFilter.colorCubeWithColorSpace()
+                plain.inputImage = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: LUT.headroomEV])
+                plain.cubeDimension = Float(cubeDimension); plain.cubeData = cube
+                plain.colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+                let mix = CIFilter.dissolveTransition()
+                mix.inputImage = plain.outputImage ?? printed; mix.targetImage = printed; mix.time = Float(strength)
+                printed = mix.outputImage ?? printed
+            }
+            img = printed
+            var scanned = options
+            scanned.scanner = nil                                  // already scanned, by the physics
+            return finish(img, stock: stock, options: scanned, exposedScene: exposedScene, mask: nil, extent: extent,
+                          short: short, context: context)
+        }
+
         // 2. Highlight mask from scene light: drives halation.
         let threshold: CGFloat = options.sceneReferred ? 0.9 : 0.62
         let mask = highlightMask(img, threshold: threshold, extent: extent)
@@ -43,6 +104,15 @@ enum FilmPipeline {
         grade.colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
         img = grade.outputImage ?? img
 
+        return finish(img, stock: stock, options: options, exposedScene: exposedScene, mask: mask, extent: extent,
+                      short: short, context: context)
+    }
+
+    /// Everything after the print: ageing, flash, halation (curve stocks), glow, softness, fringing, flare, vignette,
+    /// leaks, grain (curve stocks) and the scanner.
+    static func finish(_ input: CIImage, stock: FilmStock, options: DevelopOptions, exposedScene: CIImage, mask: CIImage?,
+                       extent: CGRect, short: CGFloat, context: CIContext) -> CIImage {
+        var img = input
         // Expired film ages the emulsion itself: before glow, leaks and grain sit on top.
         if let e = options.expired, e > 0.01 { img = expire(img, amount: e, seed: options.seed) }
 
@@ -77,24 +147,17 @@ enum FilmPipeline {
         }
 
         // 7. Lateral chromatic aberration.
-        if stock.aberration > 0 { img = aberration(img, amount: 0.0012 * stock.aberration * (options.crisp == true ? 0.5 : 1), extent: extent) }
+        if stock.aberration > 0, stock.physical == nil { img = aberration(img, amount: 0.0012 * stock.aberration * (options.crisp == true ? 0.5 : 1), extent: extent) }
 
         // 8. Lens flare ghosts from a bright point source.
-        if options.flareStrength > 0, stock.flare > 0, let hot = highlightMask(exposedScene, threshold: options.sceneReferred ? 2.5 : 0.93, extent: extent) {
+        if stock.physical == nil, options.flareStrength > 0, stock.flare > 0, let hot = highlightMask(exposedScene, threshold: options.sceneReferred ? 2.5 : 0.93, extent: extent) {
             img = flare(img, mask: hot, amount: options.flareStrength, sceneReferred: options.sceneReferred, stock: stock, extent: extent, short: short, context: context)
         }
 
         // 9. Vignette (deeper falloff with flash: the light drops off toward the corners).
-        let vignette = stock.vignette + (flash ? 0.3 : 0)
-        if vignette > 0 {
-            let v = CIFilter.vignetteEffect()
-            v.inputImage = img
-            v.center = CGPoint(x: extent.midX, y: extent.midY)
-            v.radius = Float(hypot(extent.width, extent.height) * 0.5 * 0.62)
-            v.intensity = Float(vignette * 0.85)
-            v.falloff = 0.65
-            img = v.outputImage ?? img
-        }
+        // (Physical stocks take theirs in scene light, before the film.)
+        let vignette = stock.physical == nil ? stock.vignette + (flash ? 0.3 : 0) : 0
+        if vignette > 0 { img = Self.vignette(img, intensity: vignette * 0.85, extent: extent) }
 
         // 9b. Light leak: light fogging the film from one edge.
         if let leak = options.lightLeak, leak > 0 {
@@ -111,6 +174,16 @@ enum FilmPipeline {
         if let scanner = options.scanner { img = scan(img, scanner) }
 
         return img.cropped(to: extent)
+    }
+
+    static func vignette(_ img: CIImage, intensity: Double, extent: CGRect) -> CIImage {
+        let v = CIFilter.vignetteEffect()
+        v.inputImage = img
+        v.center = CGPoint(x: extent.midX, y: extent.midY)
+        v.radius = Float(hypot(extent.width, extent.height) * 0.5 * 0.62)
+        v.intensity = Float(intensity)
+        v.falloff = 0.65
+        return v.outputImage?.cropped(to: extent) ?? img
     }
 
     /// Expired film: base fog lifts and tints the blacks, contrast and saturation fade, and the colour drifts. Which
@@ -452,6 +525,13 @@ enum FilmPipeline {
     }
 
     /// Less added grain at high ISO, where the capture's own noise already reads as grain.
+    /// How far to smooth the sensor's colour noise before a physical film sees the frame: only RAW and Process Zero
+    /// frames carry it (finished photos were already cleaned), and more at higher ISO.
+    static func chromaNoisePixels(iso: Double?, sceneReferred: Bool) -> Double {
+        guard sceneReferred, let iso, iso > 200 else { return 0 }
+        return min(5, 1.2 * (iso / 200).squareRoot())
+    }
+
     static func grainLightFactor(iso: Double?) -> Double {
         guard let iso, iso > 200 else { return 1 }
         return 1 / (1 + 0.18 * log2(iso / 200))

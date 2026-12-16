@@ -169,7 +169,8 @@ private struct RollGrid: View {
                     Button { selecting = false; chosen = [] } label: { RoundIcon(systemName: "xmark") }
                         .buttonStyle(.plain).accessibilityLabel("Cancel selection")
                 } else {
-                    PhotosPicker(selection: $picks, maxSelectionCount: 20, matching: .images, preferredItemEncoding: .current) {
+                    PhotosPicker(selection: $picks, maxSelectionCount: 20, matching: .images, preferredItemEncoding: .current,
+                                 photoLibrary: .shared()) {
                         RoundIcon(systemName: "photo.badge.plus")
                     }
                     .accessibilityLabel("Import photos")
