@@ -18,6 +18,8 @@ final class Preferences {
     var dust: Bool { didSet { d.set(dust, forKey: "dust") } }
     /// 48MP ProRAW (main camera) instead of 12MP.
     var highResolution: Bool { didSet { d.set(highResolution, forKey: "hires") } }
+    /// Keep the chosen lens: the back camera doesn't switch to the ultra-wide on its own (close-ups, low light).
+    var lockLens: Bool { didSet { d.set(lockLens, forKey: "lockLens") } }
     /// Process Zero: one unmerged Bayer RAW frame, no Apple processing (12MP).
     var zeroProcess: Bool { didSet { d.set(zeroProcess, forKey: "zero") } }
     /// Manual shutter in seconds; 0 = automatic. Over ~1 s, frames are stacked.
@@ -83,6 +85,7 @@ final class Preferences {
         lightLeak = d.double(forKey: "lightLeak")
         dust = d.bool(forKey: "dust")
         highResolution = d.bool(forKey: "hires")
+        lockLens = d.bool(forKey: "lockLens")
         zeroProcess = d.bool(forKey: "zero")
         shutter = 0          // always start on AUTO: a long night exposure shouldn't still be set the next morning
         trails = d.bool(forKey: "trails")

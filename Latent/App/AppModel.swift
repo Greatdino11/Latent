@@ -75,6 +75,7 @@ final class AppModel {
     func launch() async {
         FilmAdvanceSound.configureSession()   // never interrupt music or podcasts
         camera.setHighResolution(prefs.highResolution)
+        camera.setLensLock(prefs.lockLens)
         camera.setZero(prefs.zeroProcess)
         camera.setSlowShutter(prefs.shutter)
         await camera.start()

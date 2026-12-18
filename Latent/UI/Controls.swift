@@ -240,6 +240,9 @@ struct ControlDeck: View {
 
     var body: some View {
         let panoShots = model.pano?.scenes.count ?? 0
+        // The shutter sits on top, always dead centre, whatever the sides hold (a row of three let a wide lens
+        // picker push it off centre).
+        ZStack {
         HStack {
             if model.prefs.panoMode && panoShots > 0 {
                 Button { model.cancelPanorama() } label: {
@@ -253,7 +256,7 @@ struct ControlDeck: View {
                     .onTapGesture { if model.exposing == nil { showRoll = true } }
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            ShutterButton(enabled: model.camera.isReady && model.pano?.capturing != true, stop: model.exposing != nil) { model.capture() }
+            Color.clear.frame(width: 96, height: 1)      // room for the shutter
             if model.prefs.panoMode && panoShots > 0 {
                 Button { model.finishPanorama() } label: {
                     Text("DONE").font(Theme.mono(13, .bold)).foregroundStyle(panoShots >= 2 ? .black : Theme.dim)
@@ -268,6 +271,8 @@ struct ControlDeck: View {
                     .opacity(model.captureBusy ? 0.4 : 1)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
+        }
+        ShutterButton(enabled: model.camera.isReady && model.pano?.capturing != true, stop: model.exposing != nil) { model.capture() }
         }
         .frame(height: 84)
     }
@@ -305,7 +310,26 @@ struct LensPicker: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        HStack(spacing: 6) {
+        VStack(alignment: .trailing, spacing: 4) {
+            // Stop the camera jumping to the ultra-wide by itself (close-ups): off by default, as iOS does.
+            if model.camera.canLockLens && model.camera.position == .back {
+                let on = model.prefs.lockLens
+                Button {
+                    model.prefs.lockLens.toggle()
+                    model.camera.setLensLock(model.prefs.lockLens)
+                } label: {
+                    Image(systemName: on ? "camera.macro.slash" : "camera.macro")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(on ? Theme.amber : Theme.label)
+                        .rotationEffect(model.orientation.angle)
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(Theme.panel))
+                }
+                .buttonStyle(.plain)
+                .contentShape(Rectangle().inset(by: -8))
+                .accessibilityLabel(on ? "Lens locked: no automatic switch to ultra-wide" : "Automatic switch to ultra-wide")
+            }
+        HStack(spacing: 4) {
             ForEach(model.camera.lenses) { lens in
                 let selected = lens.id == model.camera.selectedLens
                 Button { model.camera.select(lens: lens) } label: {
@@ -313,11 +337,12 @@ struct LensPicker: View {
                         .font(Theme.mono(selected ? 12 : 11, .bold))
                         .foregroundStyle(selected ? Theme.amber : Theme.label)
                         .rotationEffect(model.orientation.angle)
-                        .frame(width: selected ? 38 : 32, height: selected ? 38 : 32)
+                        .frame(width: selected ? 38 : 30, height: selected ? 38 : 30)
                         .background(Circle().fill(Theme.panel))
                 }
                 .buttonStyle(.plain)
             }
+        }
         }
         .animation(.snappy, value: model.camera.selectedLens)
         .animation(.snappy, value: model.orientation.angle)

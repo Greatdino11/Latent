@@ -36,6 +36,8 @@ final class CameraController: NSObject {
     private(set) var lenses: [LensOption] = []
     private(set) var selectedLens = 0
     private(set) var hasFlash = false
+    /// The back camera can jump lenses by itself (a multi-lens camera with an ultra-wide), so locking the lens means something.
+    private(set) var canLockLens = false
     private(set) var position: AVCaptureDevice.Position = .back
     private(set) var hasFrontCamera = false
     /// The current camera can capture depth (for portrait blur).
@@ -73,6 +75,7 @@ final class CameraController: NSObject {
     @ObservationIgnored private var wantsHighResolution = false
     /// Process Zero: capture one unmerged Bayer RAW frame instead of ProRAW.
     @ObservationIgnored private var wantsZero = false
+    @ObservationIgnored private var wantsLensLock = false
     /// A manual (slow) shutter is set: needs a physical camera, which allows custom exposure.
     @ObservationIgnored private var wantsSlowShutter = false
     @ObservationIgnored private var stackOutput: AVCaptureVideoDataOutput?
@@ -304,6 +307,7 @@ final class CameraController: NSObject {
     /// Camera queue. Publishes facts about the current camera that the main thread needs.
     private func noteDevice() {
         guard let d = device else { return }
+        applyLensLock(d)
         let minFps = d.activeFormat.videoSupportedFrameRateRanges.map(\.minFrameRate).min() ?? 1
         let longest = min(d.activeFormat.maxExposureDuration.seconds, 1 / max(minFps, 0.5))
         Task { @MainActor in self.maxSingleExposure = longest.isFinite && longest > 0 ? longest : 1 }
@@ -610,12 +614,18 @@ final class CameraController: NSObject {
             let switchOvers = dev.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
             let hasUltraWide = dev.constituentDevices.contains { $0.deviceType == .builtInUltraWideCamera }
             let hasTele = dev.constituentDevices.contains { $0.deviceType == .builtInTelephotoCamera }
-            let factors = [1] + switchOvers
+            var factors = [1] + switchOvers
             let base = hasUltraWide ? (factors.count > 1 ? factors[1] : 1) : 1
-            lenses = factors.enumerated().map { i, f in LensOption(id: i, label: Self.label(f / base), zoomFactor: f) }
-            if !hasTele, base * 2 <= dev.maxAvailableVideoZoomFactor {
-                lenses.append(LensOption(id: lenses.count, label: "2", zoomFactor: base * 2))
+            // 2×: a crop of the main camera. On a quad-Bayer (48MP) main camera that's a native-resolution crop of
+            // the sensor, not an upscale (the format lists 2× as a secondary native zoom), so it's offered even
+            // next to a telephoto lens; without a telephoto it's offered either way, as the closest lens there is.
+            let sensorCrop = Self.offersSensorCrop(dev, at: base * 2)
+            if (!hasTele || sensorCrop), base * 2 <= dev.maxAvailableVideoZoomFactor,
+               !factors.contains(where: { abs($0 - base * 2) < 0.05 }) {
+                factors.append(base * 2)
+                factors.sort()
             }
+            lenses = factors.enumerated().map { i, f in LensOption(id: i, label: Self.label(f / base), zoomFactor: f) }
             selected = lenses.firstIndex { $0.zoomFactor == base } ?? 0
             baseZoom = base; lensZoom = base
             apply(zoom: base)
@@ -633,6 +643,38 @@ final class CameraController: NSObject {
         return Setup(ok: true, lenses: lenses, selected: selected, flash: dev.hasFlash,
                      depth: Self.hasDepth(dev) || (position == .back && AVCaptureDevice.DiscoverySession(
                         deviceTypes: Self.backDepthTypes, mediaType: .video, position: .back).devices.contains(where: Self.hasDepth)))
+    }
+
+    /// Whether the camera can zoom to `zoom` by reading a crop of its sensor at full resolution (quad-Bayer
+    /// sensors), in any of its formats or the main camera's.
+    private static func offersSensorCrop(_ dev: AVCaptureDevice, at zoom: CGFloat) -> Bool {
+        let near = { (f: AVCaptureDevice.Format) in f.secondaryNativeResolutionZoomFactors.contains { abs($0 - zoom) < 0.05 } }
+        if dev.formats.contains(where: near) { return true }
+        // a physical main camera reports it in its own zoom space (2), not the virtual camera's
+        if let main = dev.constituentDevices.first(where: { $0.deviceType == .builtInWideAngleCamera }) {
+            let own = zoom / max(1, dev.virtualDeviceSwitchOverVideoZoomFactors.first.map { CGFloat(truncating: $0) } ?? 1)
+            return main.formats.contains { $0.secondaryNativeResolutionZoomFactors.contains { abs($0 - own) < 0.05 } }
+        }
+        return false
+    }
+
+    /// Keep the lens the photographer chose: on a multi-lens camera iOS otherwise jumps to the ultra-wide by itself
+    /// for close focus (macro) or other conditions. Locked, it changes lens only when the zoom changes (a lens tap).
+    func setLensLock(_ on: Bool) {
+        queue.async {
+            self.wantsLensLock = on
+            if let d = self.device { self.applyLensLock(d) }
+        }
+    }
+
+    /// Camera queue.
+    private func applyLensLock(_ d: AVCaptureDevice) {
+        let lockable = d.isVirtualDevice && d.constituentDevices.contains { $0.deviceType == .builtInUltraWideCamera }
+        Task { @MainActor in self.canLockLens = lockable || self.virtualDevice?.constituentDevices.contains { $0.deviceType == .builtInUltraWideCamera } == true }
+        guard lockable, (try? d.lockForConfiguration()) != nil else { return }
+        if wantsLensLock { d.setPrimaryConstituentDeviceSwitchingBehavior(.restricted, restrictedSwitchingBehaviorConditions: [.videoZoomChanged]) }
+        else { d.setPrimaryConstituentDeviceSwitchingBehavior(.auto, restrictedSwitchingBehaviorConditions: []) }
+        d.unlockForConfiguration()
     }
 
     private static func label(_ x: CGFloat) -> String {
