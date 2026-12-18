@@ -36,8 +36,11 @@ if os.path.exists(_gf):                        # fitted to real Gold 200 Noritsu
     GRAIN_RMS *= (_lv(0.93) / _lv(GRAIN_SHARED)) ** 0.5
 
 # --- halation (visible, as on consumer film) ---
-HAL2 = np.array([0.04, 0.01, 0.0])
-HAL_UM = 250
+# Checked against 48 isolated lights in real Gold 200 night scans: the glow falls from ~2% of white at 210 um to
+# ~0.2% at 350 um and is orange-red (R/G 1.3-3), not pure red. A 150 um reach with some green and a touch of blue
+# matches; the old 250 um, red-only glow ran too far and read as a magenta-red ring.
+HAL2 = np.array([0.05, 0.03, 0.006])
+HAL_UM = 150
 
 # --- scanner: narrow LED bands (Frontier-like), density relative to the film base ---
 def band(c, w): b = np.exp(-0.5 * ((WL - c) / w) ** 2); return b / b.sum()
@@ -54,11 +57,36 @@ D_GREY = scan_density(np.full((1, 3), LOGH_REF))[0]
 _slope = (scan_density(np.full((1, 3), LOGH_REF + 0.15))[0] - scan_density(np.full((1, 3), LOGH_REF - 0.15))[0]) / 0.3
 SCAN_GAMMA = _slope                           # scan density per unit log exposure, per channel, at grey
 
+# Toe tracking: scanner software carries a curve per film so greys stay grey down into the thinnest shadows. The
+# three layers leave the toe at different rates (red latest), so a plain per-channel inversion loses red in thin
+# areas: dark greys go green and an underexposed lamp-lit frame turns olive instead of orange. Below the mid-tones,
+# each channel's density is mapped to the green layer's density at the same (neutral) exposure and inverted with
+# green's curve; the film's tone stays, its colour crossover goes. Grey and everything above it are untouched, so
+# the ColorChecker and daylight calibrations hold. (start and full, log10 exposure below grey)
+TOE_TRACK = (0.2, 0.7)
+_X = np.linspace(-3.5, 2.5, 241)
+_NEUTRAL_D = scan_density(np.repeat((LOGH_REF + _X)[:, None], 3, 1))   # scanner density of neutral exposures
+for _k in range(3): _NEUTRAL_D[:, _k] = np.maximum.accumulate(_NEUTRAL_D[:, _k] + 1e-9 * np.arange(len(_X)))
+
+def toe_track(dd, contrast):
+    """log10 exposure from grey per channel, as scan_curve's plain inversion but neutral-tracked in the toe."""
+    x = contrast * (dd - D_GREY) / SCAN_GAMMA
+    if not TOE_TRACK: return x
+    m = dd.copy()
+    for k in (0, 2):
+        m[..., k] = np.interp(dd[..., k], _NEUTRAL_D[:, k], _NEUTRAL_D[:, 1])
+    xt = contrast * (m - D_GREY[1]) / SCAN_GAMMA[1]
+    a, b = TOE_TRACK
+    w = np.clip((-x[..., 1:2] - a) / (b - a), 0, 1)
+    return x + w * (xt - x)
+
+LAB_KEEP_WARM = 0.5   # share of a warm light's red-blue cast the lab's colour correction leaves in
+WARM = (15.0, 70.0, 25.0, 1.1)   # warm_shift: degrees toward red, Oklab hue centre, width, chroma gain
 STYLES = {   # contrast vs scene, black (fraction of white), white point (scene light that reaches white), saturation,
              # grey balance (linear gains). Noritsu (and plain) are measured on real Gold 200 Noritsu scans.
-    'frontier': dict(contrast=1.15, black=0.002, white=4.0, saturation=1.10, balance=(1.0, 1.0, 1.0), green=18.0),
-    'noritsu':  dict(contrast=1.10, black=0.002, white=5.0, saturation=1.00, balance=(0.99, 1.0, 1.035), green=24.0),
-    'plain':    dict(contrast=1.10, black=0.002, white=5.0, saturation=1.00, balance=(0.99, 1.0, 1.035), green=24.0),
+    'frontier': dict(contrast=1.15, black=0.002, white=4.0, saturation=1.10, balance=(1.0, 1.0, 1.0), green=18.0, warm=WARM),
+    'noritsu':  dict(contrast=1.10, black=0.002, white=5.0, saturation=1.00, balance=(0.99, 1.0, 1.035), green=24.0, warm=WARM),
+    'plain':    dict(contrast=1.10, black=0.002, white=5.0, saturation=1.00, balance=(0.99, 1.0, 1.035), green=24.0, warm=WARM),
 }
 
 # The scanner's profile for this film (as Frontier/Noritsu scanners carry per film): a 3x3 correction applied to
@@ -71,7 +99,7 @@ def scan_curve(d, style='frontier', white=1.0):
     a tone curve with a soft shoulder up to the white point and a lifted black. `white`: the auto-level gain."""
     s = STYLES[style]
     def light(dd):
-        x = s['contrast'] * (dd - D_GREY) / SCAN_GAMMA              # log10 exposure from grey, per channel
+        x = toe_track(dd, s['contrast'])                            # log10 exposure from grey, per channel
         return 0.18 * 1.25 * white * 10 ** (x @ SCAN_PROFILE.T)    # grey a touch brighter than 18%; auto level
     lin = light(d)
     # each channel's black point is the bare film base (scanner software does this per channel, which keeps the
@@ -81,6 +109,7 @@ def scan_curve(d, style='frontier', white=1.0):
     W = s['white']
     lin = lin * (1 + lin / (W * W)) / (1 + lin)                    # extended Reinhard: W maps to white
     lin = green_shift(lin, s.get('green', 0.0))
+    lin = warm_shift(lin, s.get('warm'))
     lin = lin * np.array(s['balance'])
     lin = s['black'] + (1 - s['black']) * lin
     y = lin @ np.array([0.2126, 0.7152, 0.0722])
@@ -91,6 +120,25 @@ _M1 = np.array([[0.4122214708, 0.5363325363, 0.0514459929], [0.2119034982, 0.680
                 [0.0883024619, 0.2817188376, 0.6299787005]])
 _M2 = np.array([[0.2104542553, 0.7936177850, -0.0040720468], [1.9779984951, -2.4285922050, 0.4505937099],
                 [0.0259040371, 0.7827717662, -0.8086757660]])
+
+def warm_shift(lin, params):
+    """The scanner's warm-hue correction: oranges and golden yellows (Oklab hue around `centre`) turn toward red by up
+    to `degrees` and gain chroma by up to `chroma`x, as real Gold 200 scans render pumpkins, rust and sunflowers
+    orange-red where a plain inversion leaves them yellow (set on the gold200-dataset barn, balanced on its greys;
+    checked on its sunflowers). Saturated colours only, so skin is untouched."""
+    if not params: return lin
+    degrees, centre, width, chroma = params
+    lms = np.cbrt(np.maximum(lin, 0) @ _M1.T)
+    lab = lms @ _M2.T
+    h = np.degrees(np.arctan2(lab[..., 2], lab[..., 1]))
+    C = np.hypot(lab[..., 1], lab[..., 2])
+    # saturated colours only: skin (Oklab chroma ~0.05) keeps its hue, pumpkins and petals (~0.15+) turn
+    w = np.exp(-0.5 * ((((h - centre) + 180) % 360 - 180) / width) ** 2) * np.clip((C - 0.07) / 0.07, 0, 1)
+    r = np.radians(-degrees * w); k = 1 + (chroma - 1) * w
+    a = k * (lab[..., 1] * np.cos(r) - lab[..., 2] * np.sin(r))
+    b = k * (lab[..., 1] * np.sin(r) + lab[..., 2] * np.cos(r))
+    lms = np.stack([lab[..., 0], a, b], -1) @ np.linalg.inv(_M2).T
+    return np.maximum(lms ** 3 @ np.linalg.inv(_M1).T, 0)
 
 def green_shift(lin, degrees, centre=150.0, width=45.0):
     """The scanner's hue-selective correction: rotate foliage greens (Oklab hue ~150, i.e. CIELAB ~125) toward
@@ -114,7 +162,7 @@ def grain_amp(d, sd):
     d = np.maximum(d, 0)
     return sd * (d + GRAIN_FLOOR) ** GRAIN_POWER * d / (d + GRAIN_FADE)
 
-def render_scan(scene, px_um, A, seed=1, grain=1.0, style='frontier', lab=True, optics=True):
+def render_scan(scene, px_um, A, seed=1, grain=1.0, style='frontier', lab=True, optics=True, under=0.0):
     s = lambda um: um / px_um
     scene = (scene + 0.01 * scene.mean((0, 1), keepdims=True)) / 1.01            # lens flare
     if optics:
@@ -140,7 +188,13 @@ def render_scan(scene, px_um, A, seed=1, grain=1.0, style='frontier', lab=True, 
         sd = GRAIN_RMS * grain * (SCAN_UM / max(px_um, 1e-6))
         d = d + g * grain_amp(d, sd)
     if lab:
-        f = lab_balance(density(lh[::8, ::8]))
+        # measured as if normally exposed: a film camera's underexposure (`under`, stops) thins the negative, and
+        # the toe squeezes each layer's density differently (under a warm lamp: red least, blue most), so measuring
+        # the thin negative would take out the lamp's red but not its yellow and turn the frame olive
+        f = lab_balance(density(lh[::8, ::8] + under * np.log10(2)))
+        if f[0] > f[2]:                                   # the lab keeps part of a warm lamp's glow (see bake.py)
+            t = LAB_KEEP_WARM * (f[0] - f[2]) / 2
+            f = f + np.array([-t, 0, t])
         d = d - f
     if optics:
         d = blur(d, s(SCANNER_UM))
@@ -165,17 +219,18 @@ def shoulder_inverse(y, W):
     a, b, c = 1 / (W * W), 1 - y, -y
     return (-b + np.sqrt(b * b - 4 * a * c)) / (2 * a)
 
-def auto_white(d, style='frontier', target=0.97, percentile=99.0, iterations=3):
-    """Scanners set each frame's white from its brightest areas: the 99th percentile of brightness goes to ~97%.
-    Solved through the highlight shoulder (a few small re-measures), brightening up to 4x, never darkening."""
+def auto_white(d, style='frontier', target=0.92, percentile=99.0, iterations=3):
+    """Scanners set each frame's white from its brightest areas: the 99th percentile of brightness goes to ~92%
+    (L* ~97, as in real Gold 200 lab scans). Solved through the highlight shoulder (a few small re-measures),
+    brightening up to 4x, or darkening a dense negative up to 2x rather than burning its highlights flat."""
     W = STYLES[style]['white']
     gain = 1.0
     for _ in range(iterations):
         y = scan_curve(d[::6, ::6], style, gain) @ np.array([0.2126, 0.7152, 0.0722])
         hi = np.percentile(y, percentile)
-        if hi >= target * 0.995: break
-        gain *= shoulder_inverse(target, W) / shoulder_inverse(hi, W)
-        gain = float(np.clip(gain, 1.0, 4.0))
+        if abs(hi - target) <= target * 0.005 or (hi > target and gain <= 0.5): break
+        gain *= shoulder_inverse(target, W) / shoulder_inverse(min(hi, 0.999), W)
+        gain = float(np.clip(gain, 0.5, 4.0))
     return gain
 
 

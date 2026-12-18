@@ -95,6 +95,11 @@ struct DevelopOptions: Codable {
     var customStock: CustomStock? = nil
     /// The capture's ISO (from its metadata), so grain can back off where the sensor's own noise already shows.
     var iso: Double? = nil
+    /// How bright the scene really was, as EV at ISO 100 (from the capture's shutter, aperture and ISO), so a film
+    /// stock can be exposed like a real film camera would have been in that light. nil: unknown (older frames).
+    var sceneEV: Double? = nil
+    /// The capture's shutter time in seconds (a deliberately slow one is given to the film camera too).
+    var shutter: Double? = nil
     /// CRISP detail: half the stock's lens softness and colour fringing, for a sharper, modern-scan look.
     var crisp: Bool? = nil
     /// How expired the film was (0…1): fogged blacks, faded contrast, a colour shift and coarser grain.

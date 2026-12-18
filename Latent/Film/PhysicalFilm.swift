@@ -21,6 +21,15 @@ struct PhysicalFilm {
         let interimage: [[Double]]
         let interimageReachMicrons: Double, adjacencyReachMicrons: Double, adjacency: Double
         let halation: [Double], halationReachMicrons: Double, lensFlare: Double
+        let lensGlow: Double?, lensGlowMicrons: Double?   // an old lens's soft glow around bright light
+        let highlightBoost: Double?                       // how much brighter clipped lights really were (for glows)
+        let underSaturationLoss: Double?                  // colour lost per stop of underexposure (thin negatives scan muddy)
+        let warmSaturationLoss: Double?                   // colour lost under warm lamplight (its blue layer is starved)
+        let underGrainGain: Double?                       // extra grain per stop of underexposure (thin negatives)
+        let rollVariation: [Double]?                      // per-frame lab drift, density: [amber-blue, green-magenta]
+        let labKeepWarm: Double?                          // share of a warm light's red-blue cast the lab leaves in
+        let midFloor: Double?                         // scan luminance a well-lit frame's median is brought up to
+        let midClipPercentile: Double?                // ...unless more than the rest of the frame would reach white
         let lensMicrons: Double, layerMicrons: [Double], scannerMicrons: Double, scanPixelMicrons: Double
         let sharpen: Double
         let grainRMS: Double, grainCloudMicrons: Double
@@ -75,7 +84,11 @@ struct PhysicalFilm {
     /// 7–9 grain parts.
     func develop(_ scene: CIImage, micronsPerPixel um: Double, grain: Double, seed: UInt64, context: CIContext,
                  style: String = "frontier", labCorrection: Bool = true, autoLevel: Bool = true,
-                 chromaNoisePixels: Double = 0, stopAfter: Int? = nil) -> CIImage {
+                 chromaNoisePixels: Double = 0, clipLuminance: Double? = nil, underexposure: Double = 0,
+                 daylight: Double = 1, stopAfter: Int? = nil) -> CIImage {
+        // A thin (underexposed) negative is scanned with more gain, so its grain shows more: real Gold 200 night scans
+        // hold 2-3× the shadow grain of a full exposure. Grows by `underGrainGain` per stop under, up to two.
+        let grain = grain * (1 + (c.underGrainGain ?? 0) * min(2, max(0, underexposure)))
         let extent = scene.extent
         var img = scene
         // The camera sensor's colour noise is not light the film would ever see, and film lifts shadows enough to
@@ -96,10 +109,43 @@ struct PhysicalFilm {
         }
         // The camera lens: film never sees the phone's pixel-sharp image.
         img = blur(img, sigma: c.lensMicrons / um, extent: extent)
+        // A film camera's simple lens spreads a little of all light into a soft glow (spherical aberration and
+        // scatter), seen as a bloom around lamps and bright windows. The phone's lens has its own, smaller glow
+        // already, so this is the extra that real Gold scans show: energy kept, so only bright edges change.
+        // Clipped light: the capture stops at its white, but a bulb or street lamp is often hundreds of times brighter,
+        // and film records all of it, so its glows (lens and halation) are far stronger than the clipped pixels alone
+        // would make. Small clipped spots (lights) are taken as `highlightBoost` times brighter for the glows only;
+        // large clipped areas (a lit wall, white paper) are surfaces, not lights, and are left as they are.
+        var light = img
+        if let b = c.highlightBoost, b > 0, let clip = clipLuminance, clip > 0 {
+            let start = 0.8 * clip
+            let luma = [0.2126, 0.7152, 0.0722].map { $0 / (clip - start) }
+            let clipped = clamp01(colorMatrix(img, rows: [luma, luma, luma])
+                .applyingFilter("CIColorMatrix", parameters: ["inputBiasVector": CIVector(x: -start / (clip - start), y: -start / (clip - start), z: -start / (clip - start), w: 0)]))
+            // Share of clipped pixels around each point (~0.6 mm): a lamp is a small spot in the dark; a lit keyboard,
+            // wall or page fills its surroundings. Full boost below 8%, none above 25%.
+            let share = blur(clipped, sigma: 600 / um, extent: extent)
+            let small = clamp01(matrix(share, scale: [-1 / 0.17, -1 / 0.17, -1 / 0.17], bias: [1 + 0.08 / 0.17, 1 + 0.08 / 0.17, 1 + 0.08 / 0.17]))
+            // Only compact spots (bulbs, street lights) were far brighter than the phone recorded. A lit white railing,
+            // a cable or an edge clips too, but it's a lit surface, not a light: boosting it drew neon outlines. A dot
+            // fills 16× less of a 4× wider neighbourhood, a line only 4× less, so the ratio of the two shares tells
+            // them apart: full boost below 0.1, none above 0.18.
+            let near = blur(clipped, sigma: 150 / um, extent: extent)
+            let ratio = share.applyingFilter("CIDivideBlendMode", parameters: [kCIInputBackgroundImageKey: share, kCIInputImageKey: near])
+            let compact = clamp01(matrix(ratio, scale: [-1 / 0.08, -1 / 0.08, -1 / 0.08], bias: [0.18 / 0.08, 0.18 / 0.08, 0.18 / 0.08]))
+            let spots = clipped.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: small])
+                .applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: compact])
+            light = add(matrix(spots, scale: [b * clip, b * clip, b * clip], bias: [0, 0, 0]), onto: img).cropped(to: extent)
+        }
+        if let g = c.lensGlow, g > 0, let r = c.lensGlowMicrons, r > 0 {
+            let spread = blur(light, sigma: r / um, extent: extent)
+            img = matrix(add(matrix(spread, scale: [g, g, g], bias: [0, 0, 0]), onto: img),
+                         scale: [1 / (1 + g), 1 / (1 + g), 1 / (1 + g)], bias: [0, 0, 0])
+        }
         // Halation: light through the emulsion reflects off the film base and comes back into the red layer first.
         let h = c.halation
         if h.contains(where: { $0 > 0 }) {
-            let red = colorMatrix(img, rows: [[1, 0, 0], [1, 0, 0], [1, 0, 0]])
+            let red = colorMatrix(light, rows: [[1, 0, 0], [1, 0, 0], [1, 0, 0]])
             let spread = blur(red, sigma: c.halationReachMicrons / um, extent: extent)
             let glow = colorMatrix(spread, rows: [[h[0], 0, 0], [0, h[1], 0], [0, 0, h[2]]])
             img = matrix(add(glow, onto: img), scale: h.map { 1 / (1 + $0) }, bias: [0, 0, 0])
@@ -192,7 +238,30 @@ struct PhysicalFilm {
             else { read = add(grainImage, onto: read).cropped(to: extent) }
         }
         // The lab's colour correction, measured from near-neutral areas (in density, subtracted).
-        let f = labCorrection ? labFiltration(logH, context: context) : [0, 0, 0]
+        // Measured as if normally exposed: a film camera's underexposure thins the negative, and the toe squeezes each
+        // layer's density differently (under a warm lamp: red least, blue most), so measuring the thin negative would
+        // take out the lamp's red but not its yellow and turn the frame olive.
+        var f = labCorrection ? labFiltration(logH, context: context, shift: underexposure * log10(2)) : [0, 0, 0]
+        // A lab printer keeps part of a warm lamp's glow (it's the mood of the picture): taking all of its red-vs-blue
+        // out leaves the lamp's yellow and reads olive, worse the thinner the negative.
+        if let k = c.labKeepWarm, k > 0, f[0] > f[2] {
+            let t = k * (f[0] - f[2]) / 2
+            f = [f[0] - t, f[1], f[2] + t]
+        }
+        // Frame-to-frame variation, as on a real roll: the lab's correction lands a little differently on each frame
+        // (a touch warmer, cooler, greener or more magenta). Fixed per frame by `seed`, so a re-develop matches.
+        if labCorrection, let v = c.rollVariation, v.count == 2 {
+            var z = seed &+ 0x2545_F491_4F6C_DD1D
+            func unit() -> Double {
+                z &+= 0x9E37_79B9_7F4A_7C15
+                var x = z
+                x = (x ^ (x >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                x = (x ^ (x >> 27)) &* 0x94D0_49BB_1331_11EB
+                return Double((x ^ (x >> 31)) >> 11) / Double(1 << 53)
+            }
+            let warm = v[0] * (unit() + unit() - 1), tint = v[1] * (unit() + unit() - 1)   // triangular, ±v
+            f = [f[0] + warm - tint / 2, f[1] + tint, f[2] - warm - tint / 2]
+        }
         read = matrix(read, scale: [1, 1, 1], bias: f.map { -$0 })
         // Scanner optics, then its unsharp mask (which is what makes scanned grain crisp).
         read = blur(read, sigma: c.scannerMicrons / um, extent: extent)
@@ -209,18 +278,45 @@ struct PhysicalFilm {
             let bias = (0..<3).map { (log10(gain) * c.scanGamma[$0] / contrast - d0) / dR }
             return clamp01(matrix(img, scale: [1 / dR, 1 / dR, 1 / dR], bias: bias))
         }
+        // An underexposed negative's dye images are thin, and its scan comes out muddier than a full one: the real
+        // Gold 200 night scans hold chroma ≤ 42 where the model alone kept a lamp-lit wall at 58 two stops under.
+        // Under a warm lamp the blue layer is starved even at a normal exposure, the same thinness in one layer, and
+        // well-exposed lamp frames came out at chroma ~52 against ≤ 41 in real scans. The larger of the two losses,
+        // so a dim lamp-lit frame isn't muddied twice.
+        let thinSaturation = 1 - max((c.underSaturationLoss ?? 0) * min(2, max(0, underexposure)),
+                                     (c.warmSaturationLoss ?? 0) * (1 - min(1, max(0, daylight))))
+        let thin = { (img: CIImage) -> CIImage in
+            // in gamma-encoded values: desaturating linear light pulls orange toward salmon-pink
+            thinSaturation >= 0.999 ? img
+                : clamp01(img.applyingFilter("CILinearToSRGBToneCurve")
+                    .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: thinSaturation, kCIInputBrightnessKey: 0, kCIInputContrastKey: 1])
+                    .applyingFilter("CISRGBToneCurveToLinear"))
+        }
         // Auto level: the scanner puts the frame's brightest areas near white and its darkest near black.
         guard autoLevel, let levels = levels(toEncoded(read, 1).cropped(to: extent), curve: curve, style: style, base: f.map { -$0 },
                                                   grainSD: grain > 0.001 ? c.grainRMS * grain * c.scanPixelMicrons / um * scanGain(um)
                                                       * (grainTexture != nil ? c.grainTextureGain ?? 1 : 1) : 0,
-                                                  context: context) else {
-            return cube(toEncoded(read, 1), curve, c.curveDimension).cropped(to: extent)
+                                                  underexposure: underexposure, daylight: daylight, context: context) else {
+            return thin(cube(toEncoded(read, 1), curve, c.curveDimension)).cropped(to: extent)
         }
         let scan = cube(toEncoded(read, levels.gain), curve, c.curveDimension)
-        return clamp01(matrix(scan, scale: levels.scale, bias: levels.bias)).cropped(to: extent)
+        return thin(clamp01(matrix(scan, scale: levels.scale, bias: levels.bias))).cropped(to: extent)
     }
 
     static let grainDimension = 33
+
+    /// A small copy for measuring, each pixel the average of the area it covers. A plain scale transform only does
+    /// that on the Mac: on iPhone Core Image samples single pixels when shrinking, so stray dark specks read as the
+    /// frame's black, the auto-level pulled too little and the blacks came out lifted (and the measures were noisy).
+    private func averaged(_ img: CIImage, scale k: CGFloat) -> CIImage {
+        guard k < 0.5 else { return img.transformed(by: CGAffineTransform(scaleX: k, y: k)) }
+        return img.clampedToExtent().applyingGaussianBlur(sigma: 0.5 / k).cropped(to: img.extent)
+            .transformed(by: CGAffineTransform(scaleX: k, y: k))
+    }
+
+    /// How far the scan may darken a frame whose highlights already pass white: like a lab scanner reading a dense
+    /// negative, it pulls a lamp-lit or sunny frame down up to a stop rather than burning its highlights flat.
+    nonisolated(unsafe) static var minScanGain: Double = 0.5
 
     /// Process Zero frames (the sensor's raw data, decoded without Apple's processing) carry a coloured black
     /// offset: some of the sensor's black level is left in, then multiplied by the lens-shading correction (which
@@ -393,11 +489,11 @@ struct PhysicalFilm {
     /// channel's base is put back where it sits at gain 1, as a scanner sets black from the film base. Black: then
     /// the darkest 0.5% goes to near black (never lifting). Returns the gain and the per-channel matrix to apply.
     private func levels(_ encoded: CIImage, curve: Data, style: String, base baseDensity: [Double], grainSD: Double,
-                        context: CIContext)
+                        underexposure: Double, daylight: Double, context: CIContext)
         -> (gain: Double, scale: [Double], bias: [Double])? {
         let e = encoded.extent
         let k = min(1, 360 / max(e.width, e.height))
-        let small = encoded.transformed(by: CGAffineTransform(scaleX: k, y: k))
+        let small = averaged(encoded, scale: k)
         let r = small.extent.integral, w = Int(r.width), h = Int(r.height)
         guard w > 4, h > 4 else { return nil }
         var px = [Float](repeating: 0, count: w * h * 4)
@@ -448,8 +544,8 @@ struct PhysicalFilm {
             var gain = start, y = luminance(gain, grain: grain)
             for _ in 0..<3 {
                 let hi = percentile(y, c.whitePercentile)
-                if hi >= c.whiteTarget * 0.995 { break }
-                gain = min(cap, max(1, gain * inverse(c.whiteTarget) / inverse(hi)))
+                if abs(hi - c.whiteTarget) <= c.whiteTarget * 0.005 || (hi > c.whiteTarget && gain <= Self.minScanGain) { break }
+                gain = min(cap, max(Self.minScanGain, gain * inverse(c.whiteTarget) / inverse(hi)))
                 y = luminance(gain, grain: grain)
             }
             return (gain, y)
@@ -461,11 +557,40 @@ struct PhysicalFilm {
             let extra = min(2, max(1, inverse(clean) / inverse(max(grainy, 1e-3))))
             (gain, y) = solve(gain, cap: gain * extra, grain: true)
         }
+        // A backlit or sunny frame: the phone exposed for the sky, so the scene's middle sits low, and the white
+        // point (set by the sky) holds it there. A lab prints such a negative for the subject and lets the sky go
+        // to white: bring the median up to the floor, stopping where more than midClipPercentile's share would burn.
+        // Only in good daylight (fading out by half a stop under, and under warm lamplight, `daylight` 0): a lamp-lit
+        // room is meant to stay moody, and its hot spot by the lamp would burn.
+        if let floor = c.midFloor, underexposure < 0.5, daylight > 0.01 {
+            let weight = (1 - max(0, underexposure) / 0.5) * min(1, daylight)
+            func median(_ g: Double) -> Double { percentile(luminance(g, grain: false), 50) }
+            func top(_ g: Double) -> Double { percentile(luminance(g, grain: false), c.midClipPercentile ?? 90) }
+            var target = gain
+            for _ in 0..<4 {
+                let m = median(target)
+                guard m > 1e-4, m < floor * 0.99, target < 4 else { break }
+                target = min(4, target * pow(floor / m, 1 / 1.1))
+            }
+            if target > gain * 1.01 {
+                let burn = 0.98                                       // as good as white on the print
+                if top(target) > burn {                               // too much would burn: the most it can take
+                    var lo = gain, hi = target
+                    for _ in 0..<6 { let g = (lo * hi).squareRoot(); if top(g) > burn { hi = g } else { lo = g } }
+                    target = lo
+                }
+                gain = gain * pow(target / gain, weight)
+            }
+        }
         guard gain.isFinite else { return nil }
         // film base per channel: where it lands at this gain, and where it belongs (gain 1, made neutral)
         let baseIn = baseDensity.map { ($0 - c.scanDensity[0]) / dR }      // the film base as read, after the lab's correction
         let base = scanned(baseIn, gain), home = scanned(baseIn, 1).reduce(0, +) / 3
-        let lift = base.map { min(0.2, max(0, $0 - home)) }
+        // Both ways: the lab's colour balance moves each channel's base up or down, and the scanner puts every
+        // channel's own base at black before the balance shows, so a warm light stays warm down into the shadows.
+        // (Correcting only the channels it lifted crushed the lab-lowered red in dark tones: lamp-lit frames went
+        // olive, more so the darker they were.) The neutral remainder is taken out by the auto-black below.
+        let lift = base.map { min(0.2, max(-0.2, $0 - home)) }
         // v = (o − lift) / (1 − lift) per channel, then the darkest 0.5% to black: w = (v − b) / (1 − b)
         let yv = samples.map { s -> Double in
             let o = seen(s, gain)
@@ -504,25 +629,25 @@ struct PhysicalFilm {
     // MARK: lab correction (CPU, on a small copy)
 
     /// Per-layer filtration in density units: pulls the average colour of near-neutral areas part-way to grey.
-    func labFiltration(_ logH: CIImage, context: CIContext) -> [Double] {
+    func labFiltration(_ logH: CIImage, context: CIContext, shift: Double = 0) -> [Double] {
         let e = logH.extent
         let k = min(1, 160 / max(e.width, e.height))
-        let small = logH.transformed(by: CGAffineTransform(scaleX: k, y: k))
+        let small = averaged(logH, scale: k)
         let r = small.extent.integral, w = Int(r.width), h = Int(r.height)
         guard w > 4, h > 4 else { return [0, 0, 0] }
         var px = [Float](repeating: 0, count: w * h * 4)
         context.render(small, toBitmap: &px, rowBytes: w * 16, bounds: r, format: .RGBAf, colorSpace: nil)
-        return labFiltration(logH: px, count: w * h)
+        return labFiltration(logH: px, count: w * h, shift: shift)
     }
 
     /// The same, from RGBA log-exposure pixels (exposed for tests).
-    func labFiltration(logH px: [Float], count: Int) -> [Double] {
+    func labFiltration(logH px: [Float], count: Int, shift: Double = 0) -> [Double] {
         var dev: [[Double]] = []
         dev.reserveCapacity(count)
         for i in 0..<min(count, px.count / 4) {
             // camera frames can hold the odd non-finite value (a hot pixel, a decode edge): it doesn't vote
             guard (0..<3).allSatisfy({ px[i * 4 + $0].isFinite }) else { continue }
-            let d = (0..<3).map { density(Double(px[i * 4 + $0]), layer: $0) - c.dRef[$0] }
+            let d = (0..<3).map { density(Double(px[i * 4 + $0]) + shift, layer: $0) - c.dRef[$0] }
             if d.allSatisfy({ abs($0) < 0.6 }) { dev.append(d) }        // skip clipped highlights and deep shadows
         }
         guard dev.count > 20 else { return [0, 0, 0] }

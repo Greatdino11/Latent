@@ -40,7 +40,9 @@ enum FilmPipeline {
         // A physical stock develops and prints the scene itself (its own halation and grain included).
         if let name = stock.physical, let film = PhysicalFilm.load(name) {
             // Finished (SDR) sources: their mid-grey sits a little above the scene's 0.18.
-            let source = options.sceneReferred ? img : img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -0.32])
+            // In dim light the film gets less than the phone's sensor did: up to two stops under, like a real film camera.
+            let under = options.sceneReferred ? -filmUnderexposure(options, filmISO: Double(stock.iso)) : -0.32
+            let source = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: under])
             // Slider 1 is the film's real (measured) grain; above it the grain climbs faster, to 4× at the top, like
             // pushed or expired film, since real grain is subtle on a whole 12 MP frame.
             let slider = options.grainAmount
@@ -69,11 +71,19 @@ enum FilmPipeline {
                 lit = flare(lit, mask: hot, amount: options.flareStrength, sceneReferred: options.sceneReferred, stock: stock,
                             extent: extent, short: short, context: context)
             }
+            // Where the capture clipped, in the light now reaching the film: Latent's negatives hold the scene up to 16×
+            // its metered grey level (~0.18), so anything past ~15 there is clipped light, moved by the exposure and the cast.
+            var clip: Double? = nil
+            if options.sceneReferred {
+                let castY = (options.lightCast?.count == 3) ? 0.2126 * options.lightCast![0] + 0.7152 * options.lightCast![1] + 0.0722 * options.lightCast![2] : 1
+                clip = 15 * pow(2, ev + under) * castY
+            }
             // Developed, then scanned: Latent's lab scanner choice picks the scanner (none: a plain scan).
             let style = options.scanner?.rawValue ?? "plain"
             var printed = film.develop(lit, micronsPerPixel: 36000 / Double(max(extent.width, extent.height)),
                                        grain: grainUser * grainLightFactor(iso: options.iso), seed: options.seed, context: context,
-                                       style: style, chromaNoisePixels: chromaNoisePixels(iso: options.iso, sceneReferred: options.sceneReferred))
+                                       style: style, chromaNoisePixels: chromaNoisePixels(iso: options.iso, sceneReferred: options.sceneReferred),
+                                       clipLuminance: clip, underexposure: -under, daylight: daylightShare(options.lightCast))
             // Partial strength: blend toward the plain print (the cube is mostly neutral then).
             let strength = min(1, max(0, options.strength ?? 1))
             if strength < 0.999 {
@@ -176,6 +186,13 @@ enum FilmPipeline {
         return img.cropped(to: extent)
     }
 
+    /// How much a frame's light is daylight, 0…1, from its RAW light cast (the gains back to 5500 K): near-neutral
+    /// in daylight (blue/red 0.8–1.2), strongly warm under lamps (≤ 0.6). Frames without a cast count as daylight.
+    static func daylightShare(_ cast: [Double]?) -> Double {
+        guard let cast, cast.count == 3, cast[0] > 0, cast.allSatisfy(\.isFinite) else { return 1 }
+        return LUT.smoothstep(0.6, 0.8, cast[2] / cast[0])
+    }
+
     static func vignette(_ img: CIImage, intensity: Double, extent: CGRect) -> CIImage {
         let v = CIFilter.vignetteEffect()
         v.inputImage = img
@@ -267,6 +284,16 @@ enum FilmPipeline {
     static func add(_ light: CIImage, onto img: CIImage) -> CIImage {
         let f = CIFilter.linearDodgeBlendMode(); f.inputImage = light; f.backgroundImage = img
         return f.outputImage ?? img
+    }
+
+    /// Adds light to an opaque image without clamping (scene light runs far above 1). Addition compositing sums
+    /// alpha too (1 + 1), so the colour is doubled back and alpha set to 1.
+    static func addLight(_ light: CIImage, onto img: CIImage) -> CIImage {
+        light.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: img])
+            .applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 2, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: 2, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 2, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
     }
 
     /// Grey image: how far each pixel's luminance is above `threshold`, in units of the threshold.
@@ -389,7 +416,11 @@ enum FilmPipeline {
             light = light.map { add(d, onto: $0) } ?? d
         }
         guard let light else { return img }
-        return add(light.cropped(to: extent), onto: img)
+        // Not `add`: its blend mode clamps to 0–1, and on a physical stock this lands on scene light, where it cut
+        // everything over ~2.5 stops above grey before the film (flat skies, and the scan then brightened the frame).
+        // (cropped: an unbounded extent here left the physical scan's auto-level nothing to measure, so flare
+        // frames skipped their black and white points)
+        return addLight(light.cropped(to: extent), onto: img).cropped(to: extent)
     }
 
     /// Fresh uniform RGB noise as large as the frame. CIRandomGenerator tiles a small texture, which shows up as a
@@ -527,6 +558,23 @@ enum FilmPipeline {
     /// Less added grain at high ISO, where the capture's own noise already reads as grain.
     /// How far to smooth the sensor's colour noise before a physical film sees the frame: only RAW and Process Zero
     /// frames carry it (finished photos were already cleaned), and more at higher ISO.
+    /// How many stops a real film camera would have underexposed this scene: Gold 200 in a camera at f/2.8 that
+    /// won't go slower than 1/30 s handheld needs a scene of about EV 6.9 at ISO 100; dimmer scenes come out thin,
+    /// dark and muddy, as real Gold does indoors and at night. A deliberately slow shutter (over 1/15 s, a manual
+    /// one) is given to the film camera too. Capped at two stops so a frame still prints; flash lights the subject,
+    /// so flash frames are never under. Frames from before the scene's brightness was recorded assume the phone's
+    /// main lens at 1/60 s.
+    static func filmUnderexposure(_ options: DevelopOptions, filmISO: Double = 200) -> Double {
+        guard options.sceneReferred, options.flashFired != true else { return 0 }
+        let sceneEV: Double
+        if let ev = options.sceneEV { sceneEV = ev }
+        else if let iso = options.iso, iso > 0 { sceneEV = log2(1.78 * 1.78 * 60) - log2(iso / 100) }
+        else { return 0 }
+        let filmShutter = max(1.0 / 30, (options.shutter ?? 0) > 1.0 / 15 ? options.shutter! : 0)
+        let needed = log2(2.8 * 2.8 / filmShutter) - log2(filmISO / 100)
+        return min(2, max(0, needed - sceneEV))
+    }
+
     static func chromaNoisePixels(iso: Double?, sceneReferred: Bool) -> Double {
         guard sceneReferred, let iso, iso > 200 else { return 0 }
         return min(5, 1.2 * (iso / 200).squareRoot())

@@ -1,6 +1,7 @@
 """Real Gold 200 grain, cut from flat sky in lab scans and quilted into a seamless texture for the app.
 
     python3 -I tools/film/grain_texture.py <35mm scan.jpg> [...]
+    python3 -I tools/film/grain_texture.py --even      (re-even the existing texture's grain strength)
 
 The scans are full-frame 35 mm lab scans (long side = 36 mm). Grain is taken as what's left of log light after
 removing the picture (a small blur), sign-flipped so it reads as density like the app's grain, and each patch is
@@ -76,11 +77,33 @@ def quilt(ps, rng):
             if rng.integers(2): p = p[:, ::-1]
             yy = (np.arange(PATCH) + gy) % SIZE; xx = (np.arange(PATCH) + gx) % SIZE
             tex[np.ix_(yy, xx)] += w * p
+    tex = even(tex)
     tex -= tex.mean((0, 1))
     return tex / tex.std((0, 1))                                # unit std per channel
 
 
+def window_power():
+    """Sum of squared windows at each texel. SIZE isn't a multiple of HOP, so the last row and column of patches wrap
+    over the first and that band gets a third window: stronger grain in one row and one column, which every repeat of
+    the texture in the app carried, drawing a faint grid at high grain."""
+    w1 = np.sin(np.pi * (np.arange(PATCH) + 0.5) / PATCH) ** 2
+    line = np.zeros(SIZE)
+    for g in range(0, SIZE, HOP):
+        line[(np.arange(PATCH) + g) % SIZE] += w1
+    return line[:, None] * line[None, :]
+
+
+def even(tex):
+    """Divide out the uneven window power so grain strength is the same everywhere."""
+    return tex / np.sqrt(window_power() / window_power().mean())[..., None]
+
+
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--even']:                              # fix an already-written texture in place
+        t = (np.asarray(Image.open(OUT), np.float64) - 128) / 32
+        t = even(t); t -= t.mean((0, 1)); t /= t.std((0, 1))
+        Image.fromarray(np.clip(np.round(128 + 32 * t), 0, 255).astype(np.uint8)).save(OUT, optimize=True)
+        sys.exit('evened %s' % os.path.relpath(OUT))
     rng = np.random.default_rng(7)
     ps = [p for path in sys.argv[1:] for p in patches(path, rng)]
     if len(ps) < 50: sys.exit('not enough flat sky found (%d patches)' % len(ps))

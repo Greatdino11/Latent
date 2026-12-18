@@ -34,6 +34,13 @@ actor Darkroom {
         if frame.singleFrame { options.processZero = true }
         if options.iso == nil, let exif = frame.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any],
            let iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue { options.iso = iso }
+        if options.sceneEV == nil, let exif = frame.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any],
+           let t = (exif[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue,
+           let n = (exif[kCGImagePropertyExifFNumber as String] as? NSNumber)?.doubleValue,
+           let iso = options.iso, t > 0, n > 0, iso > 0 {
+            options.sceneEV = log2(n * n / t) - log2(iso / 100)
+            options.shutter = t
+        }
         options.negativeFormat = NegativeCodec.current
         // Depth (portrait captures, iPhone Portrait-mode imports): kept so blur and focus can change later.
         var depth: (image: CIImage, png: Data)?
@@ -117,27 +124,47 @@ actor Darkroom {
         return try print(scene, stock: stock, options: options, metadata: metadata, depth: depthImage, clock: &clock)
     }
 
-    /// RAW frames: per-channel gains from the camera's white balance back to daylight (5500 K), measured on a tiny
-    /// decode both ways. Daylight film sees the light's real colour; physical stocks use this to put it back.
+    /// RAW frames: per-channel gains from the camera's white balance back to daylight (5500 K). Daylight film sees
+    /// the light's real colour; physical stocks use this to put it back. Measured pixel by pixel on two decodes (the
+    /// camera's balance and daylight), taking the median ratio over well-exposed pixels under the clip. (It was the ratio of two
+    /// whole-frame averages from a tiny decode without extended range: a warm lamp saturates red first, and how much
+    /// of the frame was squeezed under 1 changed with exposure and framing, so the same lamp measured anywhere from
+    /// mildly to wildly warm, and frames swung between saturated and greenish.)
     private func lightCast(of frame: CapturedFrame) -> [Double]? {
         guard case .raw(let data, let hint) = frame.source else { return nil }
-        func average(daylight: Bool) -> [Double]? {
+        func decode(daylight: Bool) -> (w: Int, h: Int, px: [Float])? {
             guard let raw = CIRAWFilter(imageData: data, identifierHint: hint) else { return nil }
-            raw.scaleFactor = Float(min(1, 256 / max(raw.nativeSize.width, raw.nativeSize.height)))
+            raw.scaleFactor = Float(min(1, 768 / max(raw.nativeSize.width, raw.nativeSize.height)))
             raw.boostAmount = 0
+            raw.extendedDynamicRangeAmount = 1                     // as the negative: nothing squeezed under 1
             if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
             if daylight { raw.neutralTemperature = 5500; raw.neutralTint = 0 }
             guard let img = raw.outputImage else { return nil }
-            let f = CIFilter.areaAverage(); f.inputImage = img; f.extent = img.extent
-            guard let out = f.outputImage else { return nil }
-            var px = [Float](repeating: 0, count: 4)
-            context.render(out, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBAf,
-                           colorSpace: linear)
-            return px.prefix(3).map(Double.init)
+            let r = img.extent.integral, w = Int(r.width), h = Int(r.height)
+            guard w > 8, h > 8 else { return nil }
+            var px = [Float](repeating: 0, count: w * h * 4)
+            context.render(img, toBitmap: &px, rowBytes: w * 16, bounds: r, format: .RGBAf, colorSpace: linear)
+            return (w, h, px)
         }
-        guard let shot = average(daylight: false), let day = average(daylight: true),
-              shot.allSatisfy({ $0 > 1e-5 }) else { return nil }
-        let gains = (0..<3).map { day[$0] / shot[$0] }
+        guard let shot = decode(daylight: false), let day = decode(daylight: true),
+              shot.w == day.w, shot.h == day.h else { return nil }
+        let n = shot.w * shot.h
+        func lum(_ i: Int) -> Double { 0.2126 * Double(shot.px[i * 4]) + 0.7152 * Double(shot.px[i * 4 + 1]) + 0.0722 * Double(shot.px[i * 4 + 2]) }
+        // Only pixels well under the sensor's clip in both decodes: near it the RAW's highlight recovery renders
+        // both balances alike, so a frame with the lamp in view or blown areas read as far less warm than it was.
+        // (Fall back to every pixel if a frame has almost nothing under the clip.)
+        var use = (0..<n).filter { i in (0..<3).allSatisfy { shot.px[i * 4 + $0] > 1e-4 && shot.px[i * 4 + $0] < 1 && day.px[i * 4 + $0] < 1 } }
+        if use.count < 200 { use = (0..<n).filter { i in (0..<3).allSatisfy { shot.px[i * 4 + $0] > 1e-4 } } }
+        guard !use.isEmpty else { return nil }
+        let dark = use.map(lum).sorted()[use.count / 5]          // skip the darkest fifth (noise)
+        var ratios: [[Double]] = [[], [], []]
+        for i in use where lum(i) > dark {
+            let d = (0..<3).map { Double(day.px[i * 4 + $0]) }
+            guard d.allSatisfy({ $0.isFinite }) else { continue }
+            for c in 0..<3 { ratios[c].append(d[c] / Double(shot.px[i * 4 + c])) }
+        }
+        guard ratios[0].count > 100 else { return nil }
+        let gains = ratios.map { r -> Double in let q = r.sorted(); return q[q.count / 2] }
         let mean = gains.reduce(0, +) / 3                         // colour only: exposure stays the camera's
         let cast = gains.map { $0 / mean }
         return cast.allSatisfy({ $0.isFinite && $0 > 0.2 && $0 < 5 }) ? cast : nil
