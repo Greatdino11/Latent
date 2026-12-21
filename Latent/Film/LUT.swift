@@ -15,7 +15,7 @@ enum LUT {
 
     /// Stable key for the cache file: changes whenever any stock parameter or the table layout changes.
     static func cacheKey(_ stock: FilmStock, expandSDR: Bool) -> String {
-        let text = "v4|\(dimension)|\(headroom)|\(expandSDR)|\(String(describing: stock))"
+        let text = "v5|\(dimension)|\(headroom)|\(expandSDR)|\(String(describing: stock))"
         var hash: UInt64 = 0xcbf29ce484222325
         for byte in text.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
         return "\(stock.id)-\(String(hash, radix: 16))"
@@ -46,7 +46,24 @@ enum LUT {
     static func transform(_ input: RGB, _ s: FilmStock) -> RGB {
         var c = RGB(max(input.x, 0), max(input.y, 0), max(input.z, 0))
         var y: RGB
-        if let w = s.mono {
+        if let name = s.profile, let model = ProfileModel.load(name) {
+            c.x *= 1 + 0.12 * s.temperature
+            c.z *= 1 - 0.12 * s.temperature
+            c.y *= 1 - 0.06 * s.tint
+            var lin = model.apply(c)
+            // Colour in the deepest shadows is mostly sensor noise (purple in lamplight): fade it out toward black.
+            let lab = ProfileModel.oklab(lin)
+            let t = min(1, max(0, (lab.x - 0.08) / 0.24))
+            let k = s.saturation * t * t * (3 - 2 * t)
+            lin = ProfileModel.fromOklab(RGB(lab.x, lab.y * k, lab.z * k))
+            y = RGB(linearToSrgb(lin.x), linearToSrgb(lin.y), linearToSrgb(lin.z))
+            if s.profileBlack > 0 {
+                let k = s.profileBlack
+                y = RGB(max(0, (y.x - k) / (1 - k)), max(0, (y.y - k) / (1 - k)), max(0, (y.z - k) / (1 - k)))
+            }
+            let f = s.profileFade
+            y = RGB(f.x + y.x * (1 - f.x), f.y + y.y * (1 - f.y), f.z + y.z * (1 - f.z))
+        } else if let w = s.mono {
             let l = (c * w).sum() / w.sum()
             let v = curve(l, s.contrast.x, s.balance.x, s.black.x, s.white.x, toe: s.toe)
             y = RGB(v, v, v) + (s.white - RGB(repeating: s.white.x)) * v   // let a tinted white tone the paper

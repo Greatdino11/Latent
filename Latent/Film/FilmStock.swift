@@ -57,6 +57,18 @@ struct FilmStock: Identifiable, Hashable {
     /// A stock simulated from its physics (PhysicalFilm, by resource name) instead of the curves above. The curves
     /// still describe it for chips and previews.
     var physical: String? = nil
+    /// A digital camera profile (ProfileModel, by resource name), fitted from the maker's published data, in place
+    /// of the curves above. Temperature and tint still shift the light first, saturation scales its colour after.
+    var profile: String? = nil
+    /// Share of the light's real colour a profile keeps (0: the phone's white balance, 1: fixed daylight).
+    var lightKept = 0.0
+    /// A profile's black point, in print values: brighter exposure lifts the shadows, recipes set them back down.
+    var profileBlack = 0.0
+    /// A profile's faded black: print values the darkest shadows lift to (a matte, milky shadow).
+    var profileFade = RGB(0, 0, 0)
+    /// Mist filter: share of the scene's light spread wide in front of the lens, as a Black Pro-Mist does. Highlights
+    /// glow and lift the shadows around them, before the profile's tone curve.
+    var mist = 0.0
 
     var isMonochrome: Bool { mono != nil }
     var displayName: String { "\(name) \(iso)" }
@@ -106,7 +118,7 @@ extension FilmStock {
     }()
 
     static let all: [FilmStock] = [honey, coast, valley, pine, dusk, twilight, night, reel, sunny, cross, bypass, clear,
-                                   gold, physicalGold, portrait, vivid, verde, mint, slide, peach, cream,
+                                   gold, physicalGold, street, memory, portrait, vivid, verde, mint, slide, peach, cream,
                                    silver, umber, noir, press]
 
     /// Built-in and custom stocks.
@@ -543,6 +555,41 @@ extension FilmStock {
         s.vignette = 0.12
         return s
     }()
+
+    /// After Fujifilm's Classic Chrome, fitted from Fujifilm's published F-Log2 data (teal skies, brick reds, muted
+    /// greens), shot the dreamy way Fujifilm recipes are: a mist filter, warm white balance, faded blacks, golden light.
+    static let street: FilmStock = {
+        var s = FilmStock(id: "street", name: "Street", iso: 400,
+                          blurb: "After Fujifilm's Classic Chrome, shot dreamy: teal skies, mist-filter glow, faded warm shadows.")
+        s.profile = "street"
+        s.exposureBias = 0.5; s.lightKept = 0.3
+        s.temperature = 0.6; s.tint = 0.03
+        s.saturation = 1.15
+        dreamy(&s)
+        return s
+    }()
+
+    /// After Fujifilm's Classic Neg., fitted from Fujifilm's published F-Log2 data (green-teal shadows, pink
+    /// highlights, twisted snapshot colour), shot dreamy like Street.
+    static let memory: FilmStock = {
+        var s = FilmStock(id: "memory", name: "Memory", iso: 400,
+                          blurb: "After Fujifilm's Classic Neg., shot dreamy: pastel snapshot colour, mist-filter glow, faded shadows.")
+        s.profile = "memory"
+        s.exposureBias = 0.4; s.lightKept = 0.3
+        s.temperature = 0.35
+        s.saturation = 1.25
+        dreamy(&s)
+        return s
+    }()
+
+    /// The dreamy Fujifilm-recipe look: mist filter, milky warm blacks, golden highlights, visible fine grain, a soft lens.
+    private static func dreamy(_ s: inout FilmStock) {
+        s.mist = 0.2
+        s.profileFade = RGB(0.045, 0.04, 0.032)
+        s.highlightTint = RGB(0.02, 0.004, -0.045)
+        s.grain = 0.45; s.grainSize = 0.9; s.halation = 0.15; s.halationTint = RGB(1, 0.6, 0.35)
+        s.bloom = 0; s.softness = 0.25; s.aberration = 0.1; s.flare = 0.6; s.vignette = 0.15
+    }
 
     /// After Kodak Tri-X 400: the classic reportage black & white — punchy mids, gritty grain.
     static let press: FilmStock = {

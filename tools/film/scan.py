@@ -13,6 +13,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from phone import *
 
 # --- optics (microns, Gaussian sigma) ---
+ADJACENCY = 0.10                              # edge effect of development, 60 um reach. Measured where the camera gate
+                                              # borders sky on real Gold 200 negatives (overshoot under ~1%): 0-0.15; was 0.25
 LENS_UM = 12.0                                # camera lens + film MTF beyond the phone's own: matched to edges in real
                                               # Gold 200 lab scans (10-90% rise ~25 um, overshoot ~9% after the scanner)
 LAYER_UM = np.array([6.0, 4.5, 3.5])          # light spread in the red / green / blue layers (red is deepest)
@@ -173,7 +175,7 @@ def render_scan(scene, px_um, A, seed=1, grain=1.0, style='frontier', lab=True, 
     if optics:                                                                      # light spread in each layer
         lh = np.stack([blur(lh[..., k:k + 1], s(LAYER_UM[k]))[..., 0] for k in range(3)], -1)
     n = np.clip(lh, TOE, SHOULDER)
-    lh = lh - blur(n, s(20)) @ M_INTER.T - 0.25 * (blur(n, s(60)) - n)
+    lh = lh - blur(n, s(20)) @ M_INTER.T - ADJACENCY * (blur(n, s(60)) - n)
     d = scan_density(lh)
     if grain:
         # Grain lives in the developed dye: zero-mean noise in the density the scanner reads (so its strength never

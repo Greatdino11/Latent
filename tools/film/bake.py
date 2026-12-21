@@ -51,7 +51,7 @@ consts = {
     'lutDimension': S.NA, 'scanDimension': S.NS, 'curveDimension': S.NC, 'sceneMax': S.SCENE_MAX,
     'logH': [S.LH0, S.LH1], 'scanDensity': [S.D0, S.D1], 'toe': S.TOE, 'shoulder': S.SHOULDER,
     'gamma': S.GAMMA.tolist(), 'dmin': S.DMIN.tolist(), 'dRef': S.D_REF.tolist(),
-    'interimage': S.M_INTER.tolist(), 'interimageReachMicrons': 20, 'adjacencyReachMicrons': 60, 'adjacency': 0.25,
+    'interimage': S.M_INTER.tolist(), 'interimageReachMicrons': 20, 'adjacencyReachMicrons': 60, 'adjacency': S.ADJACENCY,
     'halation': S.HAL2.tolist(), 'halationReachMicrons': S.HAL_UM, 'lensFlare': 0.01,
     # Old-lens glow (Swift only, applied to scene light): fitted to 48 lights in real Gold 200 night scans together
     # with the clipped-light boost, which stands in for the brightness the phone's capture clips away.
@@ -69,9 +69,18 @@ consts = {
     'labAmount': 0.5,
     # A printer keeps part of a warm lamp's glow; removing all of its red-blue cast left lamp-lit frames olive.
     'labKeepWarm': S.LAB_KEEP_WARM,
-    # A backlit or sunny frame's median is lifted to ~L* 42, as a lab prints for the subject, unless more than 10%
-    # of the frame would then burn white (the phone exposes such frames for the sky; at 3% they stayed murky).
-    'midFloor': 0.125, 'midClipPercentile': 90.0,
+    # A backlit, sunny or overcast frame's median is lifted to ~L* 42, as a lab prints for the subject (the phone
+    # exposes such frames for the sky). Lifting with exposure burnt overcast skies flat white.
+    'midFloor': 0.125,
+    # a big bright area (overcast sky, snow) holds at ~L* 92 with its tone, instead of the white point pinning it
+    # flat white; the mid floor then lifts mids only (a highlight-protected curve, not exposure)
+    'skyCap': 0.80,
+    # A lab prints a roll at one setting: the scan gain for a normally exposed frame (raised for a thin negative),
+    # which the frame's own white point may move by printLatitude stops at most. Solved per frame from the white
+    # point alone, daylight frames the camera exposed alike swung 3.7 stops (median L* sd 11 -> 7 anchored).
+    'printGain': 1.4, 'printLatitude': 0.33,
+    # The lab's colour correction is held within this (density) of what a grey card under the light needs.
+    'labLatitude': 0.03,
     # Swift only (needs the shot's underexposure): thin negatives scan muddier; fitted to real Gold night scans.
     'underSaturationLoss': 0.12,
     # under warm lamplight even a full exposure starves the blue layer: a well-exposed lamp-lit frame lost too little

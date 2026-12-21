@@ -77,7 +77,7 @@ def render(scene, px_um, A, B, seed=1, grain=1.0):
     scene = (scene + HAL * spread) / (1 + HAL)
     lh = decLH(tri(A, encA(scene)))
     n = np.clip(lh, TOE, SHOULDER)
-    lh = lh - blur(n, 20 / px_um) @ M_INTER.T - 0.25 * (blur(n, 60 / px_um) - n)
+    lh = lh - blur(n, 20 / px_um) @ M_INTER.T - 0.10 * (blur(n, 60 / px_um) - n)
     if grain:
         rng = np.random.default_rng(seed); s = max(0.5, 12 / px_um)
         noise = blur(rng.standard_normal(lh.shape), s) * np.sqrt(s) * 1.6

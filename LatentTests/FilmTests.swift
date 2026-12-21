@@ -1104,6 +1104,22 @@ final class PhysicalFilmTests: XCTestCase {
         for v in f { XCTAssertEqual(v, 0, accuracy: 0.001) }
     }
 
+    /// The print runs evenly to the frame's edge: no dark outermost pixel with a bright line beside it.
+    func testNoLineAtTheEdge() throws {
+        let e = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let ctx = CIContext(options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!])
+        let grey = CIImage(color: CIColor(red: 0.18, green: 0.18, blue: 0.18, colorSpace: CGColorSpace(name: CGColorSpace.linearSRGB)!)!).cropped(to: e)
+        let out = try film.develop(grey, micronsPerPixel: 9, grain: 0, seed: 1, context: ctx, autoLevel: false)
+        var px = [Float](repeating: 0, count: 400 * 300 * 4)
+        ctx.render(out, toBitmap: &px, rowBytes: 400 * 16, bounds: e, format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        func green(_ x: Int, _ y: Int) -> Float { px[(y * 400 + x) * 4 + 1] }
+        for i in 0..<4 {
+            for v in [green(i, 150), green(399 - i, 150), green(200, i), green(200, 299 - i)] {
+                XCTAssertEqual(v, green(200, 150), accuracy: 0.01, "\(i) px from the edge")
+            }
+        }
+    }
+
     func testPhysicalStockIsListed() {
         XCTAssertNotNil(FilmStock.builtIn(id: "gold-physical")?.physical)
     }

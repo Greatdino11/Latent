@@ -88,6 +88,7 @@ final class AppModel {
         photosSync.refresh()
         Task { await recoverLostPrints() }      // then updates Photos too
         Task { await importDebugFiles() }
+        Task { await redevelopFromMac() }
         let styles = prefs.stylesInPhotos
         Task { await Darkroom.shared.setStylesInPhotos(styles) }
         orientation.start()
@@ -562,6 +563,43 @@ final class AppModel {
             try? FileManager.default.removeItem(at: f)
         }
         show("Added \(n) test photo\(n == 1 ? "" : "s") to Photos")
+    }
+
+    /// Re-develops named frames when the app is started from a paired Mac (tools/redevelop.sh):
+    /// `-redevelop=<frame>,<frame>` and optionally `-stock=<id>`. Launch arguments can only come from a Mac that is
+    /// paired for development. Each frame goes through `reprint`, as when tapped: its negative and settings stay. Photos
+    /// copies are marked behind and updated together next time the app opens. Progress: Documents/Debug/redevelop.txt.
+    func redevelopFromMac() async {
+        func value(_ name: String) -> String? {
+            ProcessInfo.processInfo.arguments.first { $0.hasPrefix(name) }.map { String($0.dropFirst(name.count)) }
+        }
+        guard let ids = value("-redevelop=")?.split(separator: ",").map(String.init), !ids.isEmpty else { return }
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Debug")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var log = ""
+        func note(_ line: String) {
+            log += line + "\n"
+            try? log.write(to: dir.appendingPathComponent("redevelop.txt"), atomically: true, encoding: .utf8)
+        }
+        note("run \(value("-run=") ?? "") frames \(ids.count)")
+        var stock: FilmStock?
+        if let id = value("-stock=") {
+            stock = FilmStock.with(id: id)
+            guard stock != nil else { note("unknown stock \(id)"); note("finished"); return }
+        }
+        UIApplication.shared.isIdleTimerDisabled = true          // a locked screen would stop the run
+        defer { UIApplication.shared.isIdleTimerDisabled = false }
+        var done = 0
+        for (i, id) in ids.enumerated() {
+            show("Re-developing \(i + 1) of \(ids.count)")
+            guard let item = roll.item(id: id) else { note("\(id) not on the roll"); continue }
+            guard item.hasNegative else { note("\(id) no negative"); continue }
+            do {
+                try await reprint(item, stock: stock, syncPhotos: false)
+                done += 1; note("\(id) ok")
+            } catch { note("\(id) failed: \(error.localizedDescription)") }
+        }
+        note("finished"); show("Re-developed \(done) of \(ids.count)")
     }
 
     func recoverLostPrints() async {

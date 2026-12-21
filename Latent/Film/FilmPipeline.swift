@@ -12,8 +12,10 @@ enum FilmPipeline {
         let short = min(extent.width, extent.height)
 
         // 0. Process Zero frames keep the sensor's raw noise, and its colour turns to a purple floor in deep shadow
-        // (strongest in the corners). A physical film takes that out first: film has no such floor.
-        if options.processZero == true, let name = stock.physical, let film = PhysicalFilm.load(name) {
+        // (strongest in the corners). Physical films and camera profiles take that out first: neither has such a floor.
+        // (The fix reads only the frame, nothing of the film, so profiles borrow Gold's.)
+        if options.processZero == true, stock.physical != nil || stock.profile != nil,
+           let film = PhysicalFilm.load(stock.physical ?? "gold200") {
             img = film.neutralBlackFloor(img, context: context)
         }
 
@@ -83,7 +85,8 @@ enum FilmPipeline {
             var printed = film.develop(lit, micronsPerPixel: 36000 / Double(max(extent.width, extent.height)),
                                        grain: grainUser * grainLightFactor(iso: options.iso), seed: options.seed, context: context,
                                        style: style, chromaNoisePixels: chromaNoisePixels(iso: options.iso, sceneReferred: options.sceneReferred),
-                                       clipLuminance: clip, underexposure: -under, daylight: daylightShare(options.lightCast))
+                                       clipLuminance: clip, underexposure: -under, daylight: daylightShare(options.lightCast),
+                                       lightCast: options.lightCast)
             // Partial strength: blend toward the plain print (the cube is mostly neutral then).
             let strength = min(1, max(0, options.strength ?? 1))
             if strength < 0.999 {
@@ -100,6 +103,43 @@ enum FilmPipeline {
             scanned.scanner = nil                                  // already scanned, by the physics
             return finish(img, stock: stock, options: scanned, exposedScene: exposedScene, mask: nil, extent: extent,
                           short: short, context: context)
+        }
+
+        // A camera profile shot on a fixed, daylight-leaning white balance (as Fujifilm recipes are) keeps part of the
+        // light's real colour: lamplight stays warm, shade a little cool. RAW frames carry it as gains back to
+        // daylight; luminance is kept.
+        if stock.profile != nil, stock.lightKept > 0, let cast = options.lightCast, cast.count == 3,
+           cast.allSatisfy({ $0.isFinite && $0 > 0.1 && $0 < 10 }) {
+            let g = cast.map { pow($0, stock.lightKept) }
+            let y = 0.2126 * g[0] + 0.7152 * g[1] + 0.0722 * g[2]
+            img = img.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: g[0] / y, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: g[1] / y, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: g[2] / y, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+        }
+
+        // Mist filter: light above a highlight threshold spreads into a tight halo and a broad veil, added in scene
+        // light, so bright windows, skies and the sun glow and lift the shadows around them, as a Pro-Mist does.
+        // Only the highlights' excess spreads, so a bright sky can't fog the whole frame, and it is capped (a little
+        // golden), so a bare lamp glows without burning out everything around it.
+        if stock.mist > 0 {
+            let src = img.clampedToExtent()
+            let excess = src.applyingFilter("CIColorMatrix", parameters: ["inputBiasVector": CIVector(x: -0.35, y: -0.35, z: -0.35, w: 0)])
+                .applyingFilter("CIColorClamp", parameters: ["inputMinComponents": CIVector(x: 0, y: 0, z: 0, w: 1),
+                                                             "inputMaxComponents": CIVector(x: 2.5, y: 2.2, z: 1.8, w: 1)])
+            func glow(_ sigma: CGFloat, _ w: Double) -> CIImage {
+                excess.applyingGaussianBlur(sigma: sigma).applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: w, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: w, z: 0, w: 0),
+                    "inputBVector": CIVector(x: 0, y: 0, z: w, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+            }
+            // Adding three opaque layers sums alpha to 3 as well: scale the (un-premultiplied) colour back up and
+            // set alpha to 1 again.
+            let sum = glow(short * 0.012, stock.mist * 0.45)
+                .applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: glow(short * 0.07, stock.mist * 0.65)])
+                .applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: img])
+            img = sum.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 3, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: 3, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 3, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 1)]).cropped(to: extent)
         }
 
         // 2. Highlight mask from scene light: drives halation.
@@ -585,3 +625,4 @@ enum FilmPipeline {
         return 1 / (1 + 0.18 * log2(iso / 200))
     }
 }
+

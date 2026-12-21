@@ -29,7 +29,10 @@ struct PhysicalFilm {
         let rollVariation: [Double]?                      // per-frame lab drift, density: [amber-blue, green-magenta]
         let labKeepWarm: Double?                          // share of a warm light's red-blue cast the lab leaves in
         let midFloor: Double?                         // scan luminance a well-lit frame's median is brought up to
-        let midClipPercentile: Double?                // ...unless more than the rest of the frame would reach white
+        let skyCap: Double?                           // scan luminance the brightest tenth of a frame may reach
+        let printGain: Double?                        // the roll's one scan gain for a normally exposed frame
+        let printLatitude: Double?                    // stops the frame's own content may move it either way
+        let labLatitude: Double?                      // density the frame's own colours may move the lab's correction
         let lensMicrons: Double, layerMicrons: [Double], scannerMicrons: Double, scanPixelMicrons: Double
         let sharpen: Double
         let grainRMS: Double, grainCloudMicrons: Double
@@ -85,7 +88,7 @@ struct PhysicalFilm {
     func develop(_ scene: CIImage, micronsPerPixel um: Double, grain: Double, seed: UInt64, context: CIContext,
                  style: String = "frontier", labCorrection: Bool = true, autoLevel: Bool = true,
                  chromaNoisePixels: Double = 0, clipLuminance: Double? = nil, underexposure: Double = 0,
-                 daylight: Double = 1, stopAfter: Int? = nil) -> CIImage {
+                 daylight: Double = 1, lightCast: [Double]? = nil, stopAfter: Int? = nil) -> CIImage {
         // A thin (underexposed) negative is scanned with more gain, so its grain shows more: real Gold 200 night scans
         // hold 2-3× the shadow grain of a full exposure. Grows by `underGrainGain` per stop under, up to two.
         let grain = grain * (1 + (c.underGrainGain ?? 0) * min(2, max(0, underexposure)))
@@ -242,6 +245,16 @@ struct PhysicalFilm {
         // layer's density differently (under a warm lamp: red least, blue most), so measuring the thin negative would
         // take out the lamp's red but not its yellow and turn the frame olive.
         var f = labCorrection ? labFiltration(logH, context: context, shift: underexposure * log10(2)) : [0, 0, 0]
+        // The light, not the frame's colours, sets the correction, as a lab printing a roll at one setting: what
+        // lifts a grey card under this light to grey. Measured from the frame alone, a room full of warm wood or a
+        // frame of dry grass read as a warmer light, and the same lamp printed differently shot to shot. The frame's
+        // own reading may move it by labLatitude (density) at most: enough to keep the lamp look the frame-based
+        // reading was tuned with (it takes out ~0.025 more green than a grey card), not a room's wall colour.
+        if labCorrection, let cast = lightCast, cast.count == 3, cast.allSatisfy({ $0.isFinite && $0 > 0.1 && $0 < 10 }) {
+            let grey = greyFiltration(cast)
+            let room = c.labLatitude ?? 0.03
+            f = (0..<3).map { grey[$0] + min(room, max(-room, f[$0] - grey[$0])) }
+        }
         // A lab printer keeps part of a warm lamp's glow (it's the mood of the picture): taking all of its red-vs-blue
         // out leaves the lamp's yellow and reads olive, worse the thinner the negative.
         if let k = c.labKeepWarm, k > 0, f[0] > f[2] {
@@ -259,7 +272,12 @@ struct PhysicalFilm {
                 x = (x ^ (x >> 27)) &* 0x94D0_49BB_1331_11EB
                 return Double((x ^ (x >> 31)) >> 11) / Double(1 << 53)
             }
-            let warm = v[0] * (unit() + unit() - 1), tint = v[1] * (unit() + unit() - 1)   // triangular, ±v
+            let swing = v[0] * (unit() + unit() - 1), drift = v[1] * (unit() + unit() - 1)   // triangular, ±v
+            // Lopsided, as a lab lets it go: magenta only a third as far as green, and cool half as far as warm.
+            // Together they read lavender on a grey overcast sky, a cast the operator corrects first; a slightly
+            // green or warm frame passes (and is what Gold rolls drift to).
+            let tint = drift > 0 ? drift / 3 : drift
+            let warm = swing < 0 ? swing / 2 : swing
             f = [f[0] + warm - tint / 2, f[1] + tint, f[2] - warm - tint / 2]
         }
         read = matrix(read, scale: [1, 1, 1], bias: f.map { -$0 })
@@ -300,7 +318,12 @@ struct PhysicalFilm {
             return thin(cube(toEncoded(read, 1), curve, c.curveDimension)).cropped(to: extent)
         }
         let scan = cube(toEncoded(read, levels.gain), curve, c.curveDimension)
-        return thin(clamp01(matrix(scan, scale: levels.scale, bias: levels.bias))).cropped(to: extent)
+        var printed = clamp01(matrix(scan, scale: levels.scale, bias: levels.bias))
+        if levels.lift > 1.01 {
+            printed = cube(printed.applyingFilter("CILinearToSRGBToneCurve"), Self.liftCube(levels.lift), 33)
+                .applyingFilter("CISRGBToneCurveToLinear")
+        }
+        return thin(printed).cropped(to: extent)
     }
 
     static let grainDimension = 33
@@ -490,7 +513,7 @@ struct PhysicalFilm {
     /// the darkest 0.5% goes to near black (never lifting). Returns the gain and the per-channel matrix to apply.
     private func levels(_ encoded: CIImage, curve: Data, style: String, base baseDensity: [Double], grainSD: Double,
                         underexposure: Double, daylight: Double, context: CIContext)
-        -> (gain: Double, scale: [Double], bias: [Double])? {
+        -> (gain: Double, scale: [Double], bias: [Double], lift: Double)? {
         let e = encoded.extent
         let k = min(1, 360 / max(e.width, e.height))
         let small = averaged(encoded, scale: k)
@@ -551,36 +574,43 @@ struct PhysicalFilm {
             return (gain, y)
         }
         var (gain, y) = solve(1, cap: 4, grain: false)
+        var grainExtra = 1.0
         if grainSD > 0 {
             let clean = percentile(y, c.whitePercentile)
             let grainy = percentile(luminance(gain, grain: true), c.whitePercentile)
             let extra = min(2, max(1, inverse(clean) / inverse(max(grainy, 1e-3))))
             (gain, y) = solve(gain, cap: gain * extra, grain: true)
+            grainExtra = extra
         }
-        // A backlit or sunny frame: the phone exposed for the sky, so the scene's middle sits low, and the white
-        // point (set by the sky) holds it there. A lab prints such a negative for the subject and lets the sky go
-        // to white: bring the median up to the floor, stopping where more than midClipPercentile's share would burn.
-        // Only in good daylight (fading out by half a stop under, and under warm lamplight, `daylight` 0): a lamp-lit
-        // room is meant to stay moody, and its hot spot by the lamp would burn.
+        // A lab prints a roll at one setting: the frame's exposure decides how bright it prints, not what's in it.
+        // Left to the white point alone, a frame with the sun or a lamp in it printed up to 1.6 stops darker and one
+        // without a highlight 2 stops brighter, though the camera had exposed them alike. The roll's gain (raised for
+        // a thin negative, as the scanner does) is kept; the frame's content may move it by printLatitude at most.
+        if let anchor = c.printGain {
+            let steady = min(4, anchor * pow(2, min(2, max(0, underexposure)))) * grainExtra
+            let room = pow(2, c.printLatitude ?? 0.33)
+            gain = min(steady * room, max(steady / room, gain))
+            y = luminance(gain)
+        }
+        // A big bright area (an overcast sky, snow, a white wall) isn't a highlight: the white point above pins it at
+        // white, where it prints flat and textureless. Film keeps such a sky a pale grey with its tone in it, so
+        // the brightest tenth of the frame is held at skyCap (only ever darkening, to at most 0.6 × minScanGain).
+        if let cap = c.skyCap, percentile(y, 90) > cap {
+            var lo = Self.minScanGain * 0.6, hi = gain                // a dense overcast sky may take a little more
+            for _ in 0..<8 { let g = (lo * hi).squareRoot(); if percentile(luminance(g), 90) > cap { hi = g } else { lo = g } }
+            gain = lo
+        }
+        // A backlit, sunny or overcast frame: the phone exposed for the sky, so the scene's middle sits low. A lab
+        // prints such a negative for the subject: the median is brought up to the floor. Not with the exposure
+        // (that burnt the sky to flat white) but as a lift of the mid-tones that leaves the highlights and blacks
+        // where they are (`lift`, applied after the scan). Only in good daylight (fading out by half a stop under,
+        // and under warm lamplight, `daylight` 0): a lamp-lit room is meant to stay moody.
+        var midLift = 1.0
         if let floor = c.midFloor, underexposure < 0.5, daylight > 0.01 {
             let weight = (1 - max(0, underexposure) / 0.5) * min(1, daylight)
-            func median(_ g: Double) -> Double { percentile(luminance(g, grain: false), 50) }
-            func top(_ g: Double) -> Double { percentile(luminance(g, grain: false), c.midClipPercentile ?? 90) }
-            var target = gain
-            for _ in 0..<4 {
-                let m = median(target)
-                guard m > 1e-4, m < floor * 0.99, target < 4 else { break }
-                target = min(4, target * pow(floor / m, 1 / 1.1))
-            }
-            if target > gain * 1.01 {
-                let burn = 0.98                                       // as good as white on the print
-                if top(target) > burn {                               // too much would burn: the most it can take
-                    var lo = gain, hi = target
-                    for _ in 0..<6 { let g = (lo * hi).squareRoot(); if top(g) > burn { hi = g } else { lo = g } }
-                    target = lo
-                }
-                gain = gain * pow(target / gain, weight)
-            }
+            let m = percentile(luminance(gain, grain: false), 50)
+            let w = Self.liftWeight(m)
+            if m > 1e-4, m < floor, w > 0.05 { midLift = pow(min(4, pow(floor / m, 1 / w)), weight) }   // up to 4, as the exposure was
         }
         guard gain.isFinite else { return nil }
         // film base per channel: where it lands at this gain, and where it belongs (gain 1, made neutral)
@@ -602,7 +632,31 @@ struct PhysicalFilm {
         guard b.isFinite, lift.allSatisfy(\.isFinite) else { return nil }
         let scale = lift.map { 1 / ((1 - $0) * (1 - b)) }
         let bias = lift.map { -($0 / (1 - $0) + b) / (1 - b) }
-        return (gain, scale, bias)
+        return (gain, scale, bias, midLift)
+    }
+
+    /// How much of the mid-tone lift a scan luminance takes: all of it in the low mids, fading to none at white
+    /// (highlights keep their tone) and at black (the black point stays put).
+    static func liftWeight(_ y: Double) -> Double {
+        let t = min(1, max(0, y / 0.02)), fade = t * t * (3 - 2 * t)
+        return fade * pow(max(0, 1 - y), 3)
+    }
+
+    /// The lift as a colour cube in gamma-encoded RGB: each colour scaled by lift^weight(its luminance), so hues
+    /// keep their ratios.
+    private static func liftCube(_ lift: Double, dimension n: Int = 33) -> Data {
+        func lin(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        func enc(_ v: Double) -> Double { let v = max(0, v); return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055 }
+        var cube = [Float](repeating: 0, count: n * n * n * 4)
+        for b in 0..<n { for g in 0..<n { for r in 0..<n {
+            let rgb = [r, g, b].map { lin(Double($0) / Double(n - 1)) }
+            let y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+            let k = pow(lift, liftWeight(y))
+            let o = ((b * n + g) * n + r) * 4
+            for c in 0..<3 { cube[o + c] = Float(min(1, enc(rgb[c] * k))) }
+            cube[o + 3] = 1
+        } } }
+        return cube.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
     /// Trilinear lookup in a float RGBA colour cube (red fastest), input 0–1 per channel.
@@ -661,6 +715,19 @@ struct PhysicalFilm {
         return f.allSatisfy(\.isFinite) ? f.map { min(0.5, max(-0.5, $0)) } : [0, 0, 0]
     }
 
+    /// The lab correction for a grey card (0.18) under a light of this colour (per-channel gains from daylight):
+    /// the same measure as `labFiltration`, on a frame that is all grey card.
+    func greyFiltration(_ cast: [Double]) -> [Double] {
+        let table = lutA.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        let x = cast.map { pow(min(1, max(0, 0.18 * $0 / c.sceneMax)), 0.25) }
+        let e = sampleCube(table, c.lutDimension, x)
+        let lh0 = c.logH[0], lhR = c.logH[1] - c.logH[0]
+        let d = (0..<3).map { density(e[$0] * lhR + lh0, layer: $0) - c.dRef[$0] }
+        let mean = d.reduce(0, +) / 3
+        let f = d.map { ($0 - mean) * c.labAmount }
+        return f.allSatisfy(\.isFinite) ? f.map { min(0.5, max(-0.5, $0)) } : [0, 0, 0]
+    }
+
     /// Status-M density of a film layer at log exposure `lh` (the datasheet curve, extended).
     func density(_ lh: Double, layer: Int) -> Double {
         let xs = c.curveLogH, ys = c.curveDensity[layer]
@@ -706,7 +773,9 @@ struct PhysicalFilm {
 
     private func blur(_ img: CIImage, sigma: Double, extent: CGRect) -> CIImage {
         guard sigma > 0.3 else { return img }
-        return img.clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: extent)
+        // Cropped first: a colour matrix with a bias has no edge (its outside is opaque black), so there was nothing to
+        // clamp and the blur pulled that black into the frame's outermost pixels.
+        return img.cropped(to: extent).clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: extent)
     }
 
     private func diag(_ v: Double) -> [[Double]] { [[v, 0, 0], [0, v, 0], [0, 0, v]] }
