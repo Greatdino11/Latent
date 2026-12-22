@@ -45,10 +45,7 @@ enum FilmPipeline {
             // In dim light the film gets less than the phone's sensor did: up to two stops under, like a real film camera.
             let under = options.sceneReferred ? -filmUnderexposure(options, filmISO: Double(stock.iso)) : -0.32
             let source = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: under])
-            // Slider 1 is the film's real (measured) grain; above it the grain climbs faster, to 4× at the top, like
-            // pushed or expired film, since real grain is subtle on a whole 12 MP frame.
-            let slider = options.grainAmount
-            let grainUser = (slider <= 1 ? slider : 1 + 3 * (slider - 1))
+            let grainUser = Self.physicalGrain(slider: options.grainAmount)
                 * (options.processZero == true ? 0.75 : 1) * (1 + 0.8 * (options.expired ?? 0))
             // The light's own colour: RAW frames carry how far the camera's white balance moved them from daylight,
             // and daylight film sees the light as it was (the lab's correction then takes out only part of it).
@@ -619,6 +616,10 @@ enum FilmPipeline {
         guard sceneReferred, let iso, iso > 200 else { return 0 }
         return min(5, 1.2 * (iso / 200).squareRoot())
     }
+
+    /// Slider 1 is the film's real (measured) grain and 1.5 half as much again, the grainy end of real scans. Only past
+    /// that does it climb fast, to 4× at the top, like pushed or expired film.
+    static func physicalGrain(slider: Double) -> Double { slider <= 1.5 ? slider : 1.5 + 5 * (slider - 1.5) }
 
     static func grainLightFactor(iso: Double?) -> Double {
         guard let iso, iso > 200 else { return 1 }

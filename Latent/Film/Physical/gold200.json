@@ -56,6 +56,9 @@
  ],
  "halationReachMicrons": 150,
  "lensFlare": 0.01,
+ "sunLensMicrons": 6,
+ "sunGlow": 0.3,
+ "lampSurfaceGlow": 0.6,
  "lensGlow": 0.03,
  "lensGlowMicrons": 60,
  "highlightBoost": 8,
@@ -67,7 +70,7 @@
  ],
  "scannerMicrons": 5.0,
  "scanPixelMicrons": 11.658031088082902,
- "sharpen": 1.9999999999999998,
+ "sharpen": 1.0,
  "grainRMS": 0.027540957641775766,
  "grainCloudMicrons": 1.0,
  "grainShared": 0.4,
@@ -120,7 +123,80 @@
    1.0071776355746682
   ]
  ],
- "grainTextureGain": 0.6,
+ "grainTextureGain": 0.76,
+ "grainColour": [
+  [
+   0,
+   1.8
+  ],
+  [
+   16,
+   2.0
+  ],
+  [
+   30,
+   1.7
+  ],
+  [
+   55,
+   0.95
+  ],
+  [
+   75,
+   1.2
+  ],
+  [
+   92,
+   1.0
+  ]
+ ],
+ "grainColourAxes": [
+  1.5,
+  0.5
+ ],
+ "grainUneven": [
+  0.1,
+  350
+ ],
+ "whiteGrain": 0.24,
+ "grainTone": [
+  [
+   0,
+   0.4
+  ],
+  [
+   16,
+   0.8
+  ],
+  [
+   30,
+   0.78
+  ],
+  [
+   42,
+   0.8
+  ],
+  [
+   55,
+   0.98
+  ],
+  [
+   75,
+   0.7
+  ],
+  [
+   90,
+   0.85
+  ],
+  [
+   100,
+   0.85
+  ]
+ ],
+ "grainColourLight": [
+  1.35,
+  0.6
+ ],
  "grainTextureMicrons": 5.314437555358724,
  "whiteTarget": 0.92,
  "whitePercentile": 99.0,
@@ -128,14 +204,39 @@
  "blackPercentile": 0.5,
  "labAmount": 0.5,
  "labKeepWarm": 0.5,
- "midFloor": 0.125,
+ "midFloor": 0.25,
+ "liftToe": 0.06,
+ "midContrast": 0.35,
+ "lampContrast": 1.0,
+ "vibrance": 0.5,
+ "highlightWarmth": 3.0,
+ "castFade": 0.25,
+ "highlightTarget": 97,
+ "highlightRaise": 1.0,
+ "paperWhite": 97,
+ "redDensity": 1.0,
+ "lampWhites": 0.3,
+ "lampRed": 0.65,
  "skyCap": 0.8,
  "printGain": 1.4,
  "printLatitude": 0.33,
  "labLatitude": 0.03,
  "underSaturationLoss": 0.12,
  "warmSaturationLoss": 0.2,
+ "shadowWarmth": 0.75,
+ "lampShadowWarmth": 0.95,
+ "lampGold": 0.6,
+ "lampGoldTop": 0.25,
+ "lampUmber": 0.8,
+ "dayGold": 0.35,
+ "lampGlow": 0.3,
+ "skyTurn": 9,
+ "greenTurn": 7,
+ "greenCalm": 0.5,
+ "dayShadowCool": 5,
  "underGrainGain": 0.5,
+ "grainMost": 4,
+ "grainColourMost": 2,
  "rollVariation": [
   0.03,
   0.02
@@ -1218,5 +1319,29 @@
     0.25538916792380284
    ]
   }
- ]
+ ],
+ "lampOrangeDensity": 0.8,
+ "midLiftMax": 6,
+ "denseWarm": 6,
+ "skyFringe": 0.95,
+ "skyMatch": 1,
+ "fringeReach": 4000,
+ "skyTone": 1.2,
+ "lampHighlight": [
+  88,
+  0.7
+ ],
+ "twigDepth": 10,
+ "leafTurn": 8,
+ "skinTurn": 15,
+ "skinCalm": 0.25,
+ "skyWeakTurn": 6,
+ "pineTurn": 12,
+ "twigBlue": 0.6,
+ "skyHold": 0.7,
+ "skyToneMost": 0.012,
+ "sunBoost": 0.15,
+ "skyPale": 0.65,
+ "greyGreen": 0.65,
+ "plainHold": 0.8
 }

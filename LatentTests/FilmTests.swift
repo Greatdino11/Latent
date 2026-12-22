@@ -1099,6 +1099,637 @@ final class PhysicalFilmTests: XCTestCase {
         XCTAssertGreaterThan(sd, 0.003, "there is grain"); XCTAssertLessThan(sd, 0.05, "but not snow")
     }
 
+    /// Grain shows in the mid-tones and fades toward black and white, as in real Gold 200 scans.
+    func testGrainFadesTowardBlackAndWhite() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), film = try film
+        func lStar(_ y: Double) -> Double { 116 * (y > 0.008856 ? cbrt(y) : 7.787 * y + 16.0 / 116) - 16 }
+        func grain(_ v: Double) throws -> (l: Double, sd: Double) {
+            let e = CGRect(x: 0, y: 0, width: 128, height: 128)
+            let patch = CIImage(color: CIColor(red: v, green: v, blue: v, alpha: 1, colorSpace: lin)!).cropped(to: e)
+            let out = film.develop(patch, micronsPerPixel: 10, grain: 1, seed: 3, context: ctx, autoLevel: false)
+            var px = [Float](repeating: 0, count: 128 * 128 * 4)
+            ctx.render(out, toBitmap: &px, rowBytes: 128 * 16, bounds: e, format: .RGBAf, colorSpace: lin)
+            let l = stride(from: 1, to: px.count, by: 4).map { lStar(Double(px[$0])) }, m = l.reduce(0, +) / Double(l.count)
+            return (m, (l.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Double(l.count)).squareRoot())
+        }
+        let dark = try grain(0.01), mid = try grain(0.18), bright = try grain(1.2)
+        XCTAssertLessThan(dark.l, 20); XCTAssertGreaterThan(bright.l, 85)
+        XCTAssertGreaterThan(mid.sd, 0.5, "the mid-tones keep their grain")
+        XCTAssertLessThan(dark.sd, mid.sd * 0.85)
+        // measured before the print's white cap, which takes out about half of it (finished prints: L* sd 0.40, scans 0.67)
+        // 366 scans hold more grain at L* 65-90 than the first 20 did, so the fade starts gentler than it was fitted to then
+        XCTAssertLessThan(bright.sd, mid.sd * 0.9)
+        XCTAssertGreaterThan(dark.sd, 0.05, "blacks aren't plastic")
+    }
+
+    /// Smoothing the sensor's colour noise doesn't spill a blown lamp's yellow onto what's beside it (it drew a yellow outline).
+    func testColourSmoothingLeavesNoOutline() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), film = try film
+        let e = CGRect(x: 0, y: 0, width: 400, height: 120), light = [1.25, 1.0, 0.45]
+        func fill(_ v: Double, _ r: CGRect) -> CIImage {
+            CIImage(color: CIColor(red: v * light[0], green: v * light[1], blue: v * light[2], colorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!)!).cropped(to: r)
+        }
+        let scene = fill(12, CGRect(x: 0, y: 0, width: 200, height: 120)).composited(over: fill(0.5, e))
+        func row(_ smooth: Double) -> [Float] {
+            let out = film.develop(scene, micronsPerPixel: 9, grain: 0, seed: 1, context: ctx, chromaNoisePixels: smooth, stopAfter: 1)
+            var px = [Float](repeating: 0, count: 400 * 4)
+            ctx.render(out, toBitmap: &px, rowBytes: 400 * 16, bounds: CGRect(x: 0, y: 60, width: 400, height: 1), format: .RGBAf, colorSpace: nil)
+            return px
+        }
+        let plain = row(0), smooth = row(4)
+        for x in 185..<240 { for c in 0..<3 {
+            XCTAssertEqual(smooth[x * 4 + c], plain[x * 4 + c], accuracy: 0.03, "x \(x) channel \(c)")
+        } }
+    }
+
+    /// Under a lamp, pale olive shadows turn to brown; strong oranges, bright creams, real greens and cool colours stay.
+    func testLampOliveTurnsBrown() {
+        var t = PhysicalFilm.Tint(); t.lampRed = 0.65
+        func run(_ l: Double, _ c: Double, _ h: Double) -> (c: Double, h: Double) {
+            let r = t.deepen(l, c * cos(h * .pi / 180), c * sin(h * .pi / 180))
+            return ((r.1 * r.1 + r.2 * r.2).squareRoot(), atan2(r.2, r.1) * 180 / .pi)
+        }
+        let olive = run(35, 18, 80)
+        XCTAssertLessThan(olive.h, 66); XCTAssertGreaterThan(olive.h, 54); XCTAssertEqual(olive.c, 18, accuracy: 0.1)
+        for (l, c, h) in [(55.0, 58.0, 58.0), (90, 20, 80), (40, 20, 135), (40, 20, 40), (40, 20, -100)] {
+            XCTAssertEqual(run(l, c, h).h, h, accuracy: 0.5)
+        }
+        for l in stride(from: 15.0, through: 75, by: 10) { for c in [8.0, 20, 40] {      // no hue overtakes another: no bands
+            var last = -1.0
+            for h in stride(from: 40.0, through: 140, by: 1) { let x = run(l, c, h).h; XCTAssertGreaterThan(x, last, "L \(l) c \(c) h \(h)"); last = x }
+        } }
+    }
+
+    /// Warm colours turn from orange to gold as they brighten, as in the scans; reds stay red, and neighbouring hues never cross.
+    func testWarmColoursTurnGoldAsTheyBrighten() throws {
+        let c = try film.c
+        var lamp = PhysicalFilm.Tint(); lamp.gold = c.lampGold ?? 0; lamp.goldTop = c.lampGoldTop ?? 0; lamp.umber = c.lampUmber ?? 0
+        XCTAssertGreaterThan(lamp.gold, 0); XCTAssertGreaterThan(lamp.umber, 0)
+        func hue(_ l: Double, _ c: Double, _ h: Double) -> Double {
+            let r = lamp.deepen(l, c * cos(h * .pi / 180), c * sin(h * .pi / 180)); return atan2(r.2, r.1) * 180 / .pi
+        }
+        var last = 0.0
+        for l in [25.0, 45, 60, 75, 90] { let h = hue(l, 40, 66); XCTAssertGreaterThan(h, last, "L \(l)"); last = h }
+        XCTAssertGreaterThan(last, 72); XCTAssertLessThan(hue(25, 40, 66), 62)
+        for l in [25.0, 45, 70] { XCTAssertEqual(hue(l, 50, 32), 32, accuracy: 0.01) }
+        // lamp-lit skin (hue 53-58 here, 34-53 in the scans) never turns yellow; a pumpkin, stronger in colour, does turn gold
+        for (l, c, h) in [(74.0, 28.0, 56.0), (71, 35, 53), (64, 48, 56), (45, 51, 58)] { XCTAssertLessThan(hue(l, c, h), 63, "skin \(l) \(c) \(h)") }
+        XCTAssertGreaterThan(hue(60, 72, 52), hue(60, 35, 52) + 3)
+        for l in stride(from: 15.0, through: 95, by: 10) { for c in [15.0, 25, 45] {
+            var last = -1.0
+            for h in stride(from: 30.0, through: 110, by: 1) { let x = hue(l, c, h); XCTAssertGreaterThan(x, last, "L \(l) c \(c) h \(h)"); last = x }
+        } }
+    }
+
+    /// Blues lean from violet toward cyan in daylight, foliage from yellow toward green; neither touches its neighbours.
+    func testSkiesAndFoliageLandOnTheScans() throws {
+        let c = try film.c
+        var t = PhysicalFilm.Tint(); t.skyTurn = c.skyTurn ?? 0; t.greenTurn = c.greenTurn ?? 0; t.greenCalm = c.greenCalm ?? 0
+        func run(_ l: Double, _ c: Double, _ h: Double) -> (c: Double, h: Double) {
+            let r = t.deepen(l, c * cos(h * .pi / 180), c * sin(h * .pi / 180))
+            return ((r.1 * r.1 + r.2 * r.2).squareRoot(), atan2(r.2, r.1) * 180 / .pi)
+        }
+        XCTAssertLessThan(run(70, 25, -100).h, -105)                 // a sky at hue 260 moves toward 250
+        XCTAssertGreaterThan(run(45, 35, 110).h, 113); XCTAssertLessThan(run(45, 40, 116).c, 34)
+        for h in [30.0, 60, 85, -40] { XCTAssertEqual(run(60, 30, h).h, h, accuracy: 0.01); XCTAssertEqual(run(60, 30, h).c, 30, accuracy: 0.01) }
+        for (from, to) in [(80.0, 170.0), (-140, -50)] {
+            var last = -200.0
+            for h in stride(from: from, through: to, by: 1) { let x = run(60, 25, h).h; XCTAssertGreaterThan(x, last, "h \(h)"); last = x }
+        }
+    }
+
+    /// Lamp shadows stay brown, as in real scans: more of their warmth is kept than daylight shadows keep, and only under a lamp.
+    func testLampShadowsKeepTheirWarmth() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), film = try film
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "gold200", withExtension: "json"))
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        json["lampShadowWarmth"] = json["shadowWarmth"]
+        let same = PhysicalFilm(c: try JSONDecoder().decode(PhysicalFilm.Constants.self, from: JSONSerialization.data(withJSONObject: json)),
+                                lutA: film.lutA, lutS: film.lutS, lutC: film.lutC)
+        func warmth(_ film: PhysicalFilm, _ daylight: Double, _ light: Double) -> Double {      // red over blue, relative to green, in a warm patch
+            func fill(_ r: Double, _ g: Double, _ b: Double, _ box: CGRect) -> CIImage { CIImage(color: CIColor(red: r, green: g, blue: b, alpha: 1, colorSpace: lin)!).cropped(to: box) }
+            let e = CGRect(x: 0, y: 0, width: 300, height: 100)
+            let scene = fill(1.2 * light, light, 0.65 * light, CGRect(x: 0, y: 0, width: 100, height: 100))
+                .composited(over: fill(3, 3, 3, CGRect(x: 100, y: 0, width: 100, height: 100))).composited(over: fill(0.02, 0.02, 0.02, e))
+            let out = film.develop(scene, micronsPerPixel: 60, grain: 0, seed: 1, context: ctx, daylight: daylight)
+            var px = [Float](repeating: 0, count: 4)
+            ctx.render(out, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 40, y: 50, width: 1, height: 1), format: .RGBAf, colorSpace: lin)
+            return Double((px[0] - px[2]) / max(px[1], 1e-5))
+        }
+        for light in [0.08, 0.12] {          // true shadow: the effect fades out by the mid-tones
+            XCTAssertGreaterThan(warmth(film, 0, light), warmth(same, 0, light) * 1.1, "light \(light)")
+            XCTAssertEqual(warmth(film, 1, light), warmth(same, 1, light), accuracy: 1e-4)
+        }
+    }
+
+    /// Paper white keeps a trace of grain, lighter than the mid-tones', without getting darker or tinted.
+    func testPaperWhiteKeepsATraceOfGrain() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), film = try film, e = CGRect(x: 0, y: 0, width: 160, height: 160)
+        func grey(_ v: Double, _ r: CGRect) -> CIImage { CIImage(color: CIColor(red: v, green: v, blue: v, alpha: 1, colorSpace: lin)!).cropped(to: r) }
+        let scene = grey(6, CGRect(x: 0, y: 80, width: 160, height: 80)).composited(over: grey(0.18, e))
+        func pixels(_ grain: Double) -> [Float] {
+            let out = film.develop(scene, micronsPerPixel: 9, grain: grain, seed: 3, context: ctx, labCorrection: false, daylight: 1)
+            var px = [Float](repeating: 0, count: 160 * 160 * 4)
+            ctx.render(out, toBitmap: &px, rowBytes: 160 * 16, bounds: e, format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+            return px
+        }
+        /// rows count from the top: the white half comes first
+        func stats(_ px: [Float], _ rows: Range<Int>) -> (mean: [Double], sd: Double) {
+            let ch = (0..<3).map { c in rows.flatMap { y in (16..<144).map { Double(px[(y * 160 + $0) * 4 + c]) } } }
+            let m = ch.map { $0.reduce(0, +) / Double($0.count) }
+            return (m, (ch[1].map { ($0 - m[1]) * ($0 - m[1]) }.reduce(0, +) / Double(ch[1].count)).squareRoot())
+        }
+        let a = pixels(0), b = pixels(1), clean = stats(a, 10..<60), white = stats(b, 10..<60), mid = stats(b, 100..<150)
+        XCTAssertGreaterThan(clean.mean[1], 0.9, "the test area should print near white")
+        XCTAssertGreaterThan(white.sd, 0.002); XCTAssertLessThan(white.sd, mid.sd)
+        for c in 0..<3 { XCTAssertEqual(white.mean[c], clean.mean[c], accuracy: 0.012) }
+    }
+
+    /// The grain added in paper white is the print's own grain carried on, not its opposite: where the two meet they once cancelled.
+    func testWhiteGrainFollowsThePrintsGrain() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), film = try film, e = CGRect(x: 0, y: 0, width: 160, height: 160)
+        func grey(_ v: Double, _ r: CGRect) -> CIImage { CIImage(color: CIColor(red: v, green: v, blue: v, alpha: 1, colorSpace: lin)!).cropped(to: r) }
+        /// what grain adds to the top half, printed white or mid-grey
+        func top(_ upper: Double, _ lower: Double) -> [Double] {
+            let scene = grey(upper, CGRect(x: 0, y: 80, width: 160, height: 80)).composited(over: grey(lower, e))
+            let px = [0.0, 1.0].map { grain -> [Float] in
+                let out = film.develop(scene, micronsPerPixel: 9, grain: grain, seed: 3, context: ctx, labCorrection: false, daylight: 1)
+                var px = [Float](repeating: 0, count: 160 * 160 * 4)
+                ctx.render(out, toBitmap: &px, rowBytes: 160 * 16, bounds: e, format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+                return px
+            }
+            return (10..<60).flatMap { y in (16..<144).map { x in Double(px[1][(y * 160 + x) * 4 + 1] - px[0][(y * 160 + x) * 4 + 1]) } }
+        }
+        let white = top(6, 0.18), mid = top(0.18, 6)
+        func dot(_ a: [Double], _ b: [Double]) -> Double {
+            let n = Double(a.count), ma = a.reduce(0, +) / n, mb = b.reduce(0, +) / n; return zip(a, b).reduce(0) { $0 + ($1.0 - ma) * ($1.1 - mb) }
+        }
+        XCTAssertGreaterThan(dot(white, mid) / (dot(white, white) * dot(mid, mid)).squareRoot(), 0.3)
+    }
+
+    /// The grain's colour part never carries brightness, whatever its two directions are set to.
+    func testGrainColourHasNoBrightness() {
+        let luma = [0.2126, 0.7152, 0.0722]
+        for axes in [[1.0, 1.0], [1.5, 0.5]] {
+            let rows = PhysicalFilm.grainColourRows(axes: axes, luma: luma)
+            for i in 0..<3 { XCTAssertEqual((0..<3).reduce(0) { $0 + luma[$1] * rows[$1][i] }, 0, accuracy: 1e-9) }
+        }
+        XCTAssertEqual(PhysicalFilm.grainColourRows(axes: [1, 1], luma: luma)[1][1], 1 - 0.7152, accuracy: 1e-9)
+    }
+
+    /// A small picture (each pixel covers more film) shows finer, weaker grain than a full-size one, and no tint from it.
+    func testGrainOnSmallPictures() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), film = try film, e = CGRect(x: 0, y: 0, width: 684, height: 1024)
+        func stats(_ um: Double, _ grain: Double) -> (mean: [Double], sd: Double) {
+            let patch = CIImage(color: CIColor(red: 0.18, green: 0.18, blue: 0.18, alpha: 1, colorSpace: lin)!).cropped(to: e)
+            let out = film.develop(patch, micronsPerPixel: um, grain: grain, seed: 3, context: ctx, autoLevel: false)
+            var px = [Float](repeating: 0, count: 256 * 256 * 4)
+            ctx.render(out, toBitmap: &px, rowBytes: 256 * 16, bounds: CGRect(x: 200, y: 300, width: 256, height: 256), format: .RGBAf,
+                       colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+            let ch = (0..<3).map { c in stride(from: c, to: px.count, by: 4).map { Double(px[$0]) } }
+            let m = ch.map { $0.reduce(0, +) / Double($0.count) }
+            return (m, (ch[1].map { ($0 - m[1]) * ($0 - m[1]) }.reduce(0, +) / Double(ch[1].count)).squareRoot())
+        }
+        let full = stats(9, 1), clean = stats(35, 0), small = stats(35, 1), heavy = stats(35, 4)
+        XCTAssertGreaterThan(small.sd, 0.002)
+        XCTAssertLessThan(small.sd, full.sd)
+        XCTAssertLessThan(heavy.sd, 0.08)
+        for c in 0..<3 { XCTAssertEqual(heavy.mean[c], clean.mean[c], accuracy: 0.02) }
+    }
+
+    /// Daylight prints are set for the subject: the same dark object prints brighter in the middle than off at the edge.
+    func testBrightnessFollowsTheMiddle() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), film = try film, e = CGRect(x: 0, y: 0, width: 400, height: 400)
+        func grey(_ v: Double, _ r: CGRect) -> CIImage { CIImage(color: CIColor(red: v, green: v, blue: v, alpha: 1, colorSpace: lin)!).cropped(to: r) }
+        func subject(at x: CGFloat) -> Float {
+            let r = CGRect(x: x, y: 80, width: 180, height: 240)
+            let half = grey(0.12, CGRect(x: 0, y: 0, width: 400, height: 200)).composited(over: grey(0.3, e))
+            let out = film.develop(grey(0.05, r).composited(over: half), micronsPerPixel: 60, grain: 0, seed: 1, context: ctx, labCorrection: false, daylight: 1)
+            var px = [Float](repeating: 0, count: 4)
+            ctx.render(out.cropped(to: r.insetBy(dx: 40, dy: 60)).applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: r.insetBy(dx: 40, dy: 60))]),
+                       toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBAf, colorSpace: lin)
+            return px[1]
+        }
+        XCTAssertGreaterThan(subject(at: 110), subject(at: 0) * 1.05)
+    }
+
+    /// Dull highlights come up without going flat, reversing tones or touching the mids; blank white stops at paper white.
+    func testHighlightsRiseWithoutBurning() {
+        for (top, raise) in [(61.0, 9.0), (78, 9), (87, 5), (99, 0)] {
+            let f = { (l: Double) in PhysicalFilm.highlight(l, top: top, raise: raise, white: 97) }
+            XCTAssertEqual(f(100), 97, accuracy: 0.01)
+            XCTAssertEqual(f(20), 20, accuracy: 0.01)
+            XCTAssertGreaterThan(f(top), min(top + raise - 1.8, 95))
+            var last = -1.0
+            for i in 0...200 { let v = f(Double(i) / 2); XCTAssertGreaterThan(v, last, "at \(Double(i) / 2), top \(top)"); last = v }
+            if raise > 0 { XCTAssertGreaterThan(f(top) - f(top - 10), 9, "a pale sky keeps its tone") }
+        }
+    }
+
+    /// Strong reds print darker and turn to orange, not pink, as they lighten; skin, greys, blues and greens stay put.
+    func testRedsPrintDeep() {
+        var t = PhysicalFilm.Tint(); t.redDensity = 1
+        func at(_ l: Double, _ c: Double, _ h: Double) -> (l: Double, c: Double, h: Double) {
+            let o = t.deepen(l, c * cos(h * .pi / 180), c * sin(h * .pi / 180))
+            return (o.0, (o.1 * o.1 + o.2 * o.2).squareRoot(), atan2(o.2, o.1) * 180 / .pi)
+        }
+        let berry = at(52, 77, 33), light = at(58, 69, 28)
+        XCTAssertLessThan(berry.l, 45); XCTAssertLessThan(berry.c, 66); XCTAssertGreaterThan(light.h, 36)
+        for (l, c, h) in [(65.0, 25.0, 52.0), (50, 3, 20), (45, 50, -100), (50, 40, 120), (55, 60, 60)] {
+            let o = at(l, c, h)
+            XCTAssertEqual(o.l, l, accuracy: 0.01); XCTAssertEqual(o.c, c, accuracy: 0.01); XCTAssertEqual(o.h, h, accuracy: 0.01)
+        }
+        // no tone reversals along a red getting lighter and stronger
+        var last = -1.0
+        for i in 0...60 { let v = at(10 + Double(i), 20 + Double(i), 32).l; XCTAssertGreaterThan(v, last); last = v }
+        // under a lamp a yellowed white loses colour, a hand keeps its own
+        var lamp = PhysicalFilm.Tint(); lamp.lampWhites = 0.45
+        let white = lamp.deepen(75, 5, 20), hand = lamp.deepen(55, 24, 26)
+        XCTAssertLessThan(white.2, 16); XCTAssertEqual((hand.1 * hand.1 + hand.2 * hand.2).squareRoot(), (24.0 * 24 + 26 * 26).squareRoot(), accuracy: 0.5)
+    }
+
+    /// A frame an odd number of pixels wide gets the same grain as an even one, and no tint from it.
+    func testGrainOnOddSizedFrames() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), film = try film
+        func stats(_ w: Int, grain: Double) -> (mean: [Double], sd: Double) {
+            let e = CGRect(x: 0, y: 0, width: w, height: 901)
+            let patch = CIImage(color: CIColor(red: 0.18, green: 0.18, blue: 0.18, alpha: 1, colorSpace: lin)!).cropped(to: e)
+            let out = film.develop(patch, micronsPerPixel: 10, grain: grain, seed: 3, context: ctx, autoLevel: false)
+            var px = [Float](repeating: 0, count: 256 * 256 * 4)
+            ctx.render(out, toBitmap: &px, rowBytes: 256 * 16, bounds: CGRect(x: 300, y: 300, width: 256, height: 256), format: .RGBAf,
+                       colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+            let ch = (0..<3).map { c in stride(from: c, to: px.count, by: 4).map { Double(px[$0]) } }
+            let m = ch.map { $0.reduce(0, +) / Double($0.count) }
+            return (m, (ch[1].map { ($0 - m[1]) * ($0 - m[1]) }.reduce(0, +) / Double(ch[1].count)).squareRoot())
+        }
+        let clean = stats(901, grain: 0), odd = stats(901, grain: 1), even = stats(900, grain: 1)
+        for c in 0..<3 { XCTAssertEqual(odd.mean[c], clean.mean[c], accuracy: 0.012) }
+        XCTAssertGreaterThan(even.sd, 0.004)
+        XCTAssertEqual(odd.sd / even.sd, 1, accuracy: 0.15)
+    }
+
+    /// The grain carries colour at every tone, without tinting the area it sits on.
+    func testGrainHasColourButNoTint() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), film = try film, e = CGRect(x: 0, y: 0, width: 192, height: 192)
+        XCTAssertGreaterThan(film.c.grainColourStrength(luminance: 0.01), film.c.grainStrength(luminance: 0.01) * 1.5)
+        for v in [0.02, 0.18, 0.6] {
+            let patch = CIImage(color: CIColor(red: v, green: v, blue: v, alpha: 1, colorSpace: lin)!).cropped(to: e)
+            func pixels(_ grain: Double) -> [[Double]] {
+                let out = film.develop(patch, micronsPerPixel: 10, grain: grain, seed: 3, context: ctx, autoLevel: false)
+                var px = [Float](repeating: 0, count: 192 * 192 * 4)
+                ctx.render(out, toBitmap: &px, rowBytes: 192 * 16, bounds: e, format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+                return (0..<3).map { c in stride(from: c, to: px.count, by: 4).map { Double(px[$0]) } }
+            }
+            func mean(_ x: [Double]) -> Double { x.reduce(0, +) / Double(x.count) }
+            let clean = pixels(0), grainy = pixels(1)
+            for (a, b) in [(0, 1), (2, 1)] {
+                let d = zip(grainy[a], grainy[b]).map { $0 - $1 }, m = mean(d)
+                XCTAssertEqual(m, mean(clean[a]) - mean(clean[b]), accuracy: 0.012, "tint at \(v)")
+                XCTAssertGreaterThan(mean(d.map { ($0 - m) * ($0 - m) }).squareRoot(), 0.002, "colour at \(v)")
+            }
+        }
+    }
+
+    /// Mid-tone contrast spreads tones around the frame's middle, never reverses them, and leaves black, white and the
+    /// middle itself alone.
+    func testMidContrastKeepsTheEndsAndTheMiddle() {
+        func y(_ l: Double) -> Double { l > 8 ? pow((l + 16) / 116, 3) : l / 903.3 }
+        func l(_ y: Double) -> Double { y > 0.008856 ? 116 * cbrt(y) - 16 : 903.3 * y }
+        for pivot in [20.0, 32, 44] {
+            let f = { (v: Double) in l(y(v) * PhysicalFilm.contrastGain(y(v), 0.35, pivot: pivot)) }
+            XCTAssertEqual(f(pivot), pivot, accuracy: 0.05)
+            XCTAssertEqual(f(2), 2, accuracy: 0.8); XCTAssertEqual(f(98), 98, accuracy: 0.8)
+            XCTAssertGreaterThan(f(pivot + 5) - f(pivot - 5), 12.5, "more contrast in the middle")
+            for v in stride(from: 1.0, to: 99, by: 1) { XCTAssertGreaterThan(f(v + 1), f(v), "tones stay in order") }
+        }
+        XCTAssertEqual(PhysicalFilm.contrastGain(0.2, 0), 1)
+    }
+
+    /// The colour finish: muted colours gain, strong ones and pinkish greys don't; pale greys turn cream; under lamps dark
+    /// greys lose the cast and coloured things keep theirs.
+    func testColourFinish() {
+        func chroma(_ v: (Double, Double)) -> Double { (v.0 * v.0 + v.1 * v.1).squareRoot() }
+        let day = PhysicalFilm.Tint(vibrance: 0.5, highlightWarmth: 3), lamp = PhysicalFilm.Tint(castFade: 0.6)
+        XCTAssertGreaterThan(chroma(day.applyLab(45, -8, 9)), 12 * 1.35, "dull grass gets richer")
+        XCTAssertEqual(chroma(day.applyLab(45, 40, 35)), chroma((40, 35)), accuracy: 0.5, "strong red stays")
+        XCTAssertLessThan(chroma(day.applyLab(40, 5, -3)), chroma((5, -3)) * 1.1, "lavender grey isn't brought out")
+        let sky = day.applyLab(80, 0, -2.5); XCTAssertEqual(sky.1, 0.5, accuracy: 0.5)
+        XCTAssertLessThan(day.applyLab(75, 0, -30).1, -29.9, "blue sky stays blue")
+        XCTAssertLessThan(lamp.applyLab(15, 2, 8).1, 4); XCTAssertEqual(lamp.applyLab(30, 20, 32).1, 32, accuracy: 0.01)
+        XCTAssertFalse(PhysicalFilm.Tint().isActive)
+        // a dense negative's cold greys turn neutral; colours and warm greys stay
+        var dense = PhysicalFilm.Tint(); dense.denseWarm = 6
+        XCTAssertEqual(dense.applyLab(30, 0, -5).1, 1, accuracy: 0.5)
+        let greys = stride(from: -40.0, through: 40, by: 0.5).map { dense.applyLab(30, 0, $0).1 }
+        XCTAssertTrue(zip(greys, greys.dropFirst()).allSatisfy { $0 < $1 })
+        XCTAssertEqual(dense.applyLab(30, 10, -25).1, -25, accuracy: 0.1)
+        XCTAssertEqual(dense.applyLab(30, 1, 14).1, 14, accuracy: 0.1)
+        // chroma keeps its order, so gradients stay smooth
+        for t in [day, lamp] {
+            for l in [15.0, 30, 60, 85] {
+                var last = -1.0
+                for c in stride(from: 0.0, to: 60, by: 0.5) { let v = t.applyLab(l, 0, c).1; XCTAssertGreaterThan(v, last); last = v }
+            }
+        }
+        for rgb in [[0.18, 0.18, 0.18], [0.4, 0.1, 0.05]] {
+            let out = PhysicalFilm.Tint(castFade: 0.0001).apply(rgb)
+            for k in 0..<3 { XCTAssertEqual(out[k], rgb[k], accuracy: 0.002) }
+        }
+    }
+
+    /// Beside a white sky a weak blue outline goes; a real blue sky, warm things and dark things stay.
+    func testSkyFringeLeavesRealBlue() {
+        XCTAssertGreaterThan(PhysicalFilm.calmFringe(75, -3, -10, 1).1, 1)
+        XCTAssertEqual(PhysicalFilm.calmFringe(70, -8, -44, 1).1, -44, accuracy: 0.01)
+        XCTAssertEqual(PhysicalFilm.calmFringe(75, 5, 12, 1).1, 12, accuracy: 0.01)
+        XCTAssertEqual(PhysicalFilm.calmFringe(20, 0, -10, 1).1, -10, accuracy: 0.01)
+    }
+
+    /// A calmed outline takes the open sky's own tint, not one cream for every sky; stray strong colours are never spread.
+    func testCalmedOutlinesMatchTheirSky() {
+        for sky in [(92.0, -0.5, -5.0), (94.0, 0.5, 0.0), (92.0, 1.0, 4.0)] {
+            let t = PhysicalFilm.skyTint(sky.0, sky.1, sky.2, 1).map { $0 * 0.8 }
+            _ = PhysicalFilm.Tint.lab(t) { l, a, b in XCTAssertEqual(b, sky.2, accuracy: 0.6); return (l, a, b) }
+        }
+        XCTAssertEqual(PhysicalFilm.skyTint(80, 0, -40, 1)[2], PhysicalFilm.skyTint(80, 0, -7, 1)[2], accuracy: 1e-9)
+        XCTAssertEqual(PhysicalFilm.skyTint(80, 0, -7, 0)[2], PhysicalFilm.skyTint(80, 0, 0, 1)[2], accuracy: 1e-9)
+        XCTAssertEqual(PhysicalFilm.calmFringe(75, -3, -10, 1, to: 1).1, 1, accuracy: 0.01)
+        XCTAssertEqual(PhysicalFilm.calmFringe(75, -3, 1.5, 1, to: 1).1, 1.5, accuracy: 0.01)
+    }
+
+    /// Daylight skin turns from pink toward gold and keeps its lightness; ripe berries stay red. Yellowish leaves turn green, dry
+    /// grass and deep greens stay. Neither turn may swap the order of close hues (that shows as patches).
+    func testSkinAndLeavesTurnWithoutPatches() {
+        func turned(_ set: (inout PhysicalFilm.Tint) -> Void, _ l: Double, _ c: Double, _ h: Double) -> (l: Double, c: Double, h: Double) {
+            var t = PhysicalFilm.Tint(); set(&t)
+            let v = t.deepen(l, c * cos(h * .pi / 180), c * sin(h * .pi / 180))
+            return (v.0, hypot(v.1, v.2), atan2(v.2, v.1) * 180 / .pi)
+        }
+        let skin = { (t: inout PhysicalFilm.Tint) in t.skinTurn = 15; t.skinCalm = 0.25 }, leaf = { (t: inout PhysicalFilm.Tint) in t.leafTurn = 8 }
+        let pine = { (t: inout PhysicalFilm.Tint) in t.pineTurn = 12; t.leafTurn = 8; t.greenTurn = 7 }
+        XCTAssertGreaterThan(turned(pine, 50, 27, 93).h, 101, "mustard pines turn green")
+        XCTAssertEqual(turned(pine, 45, 30, 78).h, 78, accuracy: 0.1, "reeds stay"); XCTAssertEqual(turned(pine, 84, 70, 95).h, 97, accuracy: 3, "a bright yellow leaf stays")
+        XCTAssertEqual(turned(skin, 61, 42, 43).h, 54, accuracy: 4)
+        XCTAssertEqual(turned(skin, 61, 42, 43).l, 61, accuracy: 0.01)
+        XCTAssertGreaterThan(turned(skin, 61, 42, 43).c, 34, "skin isn't washed out")
+        XCTAssertEqual(turned(skin, 40, 70, 36).h, 36, accuracy: 0.1)
+        XCTAssertGreaterThan(turned(leaf, 50, 30, 110).h, 115)
+        XCTAssertEqual(turned(leaf, 50, 30, 95).h, 95, accuracy: 0.1); XCTAssertEqual(turned(leaf, 30, 25, 135).h, 135, accuracy: 0.1)
+        for (set, range) in [(skin, stride(from: -40.0, through: 90, by: 1)), (leaf, stride(from: 85.0, through: 170, by: 1)), (pine, stride(from: 70.0, through: 170, by: 1))] {
+            let hues = range.map { turned(set, 60, 35, $0).h }
+            XCTAssertTrue(zip(hues, hues.dropFirst()).allSatisfy { $0 < $1 })
+        }
+    }
+
+    /// Clouds in a pale sky gain light and dark; a dark tree beside the sky leaves no glow, and stays as it was.
+    func testSkyToneBringsCloudsBackWithoutGlow() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), base = try film
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "gold200", withExtension: "json"))
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        func made(_ k: Double) throws -> PhysicalFilm {
+            json["skyTone"] = k
+            return PhysicalFilm(c: try JSONDecoder().decode(PhysicalFilm.Constants.self, from: JSONSerialization.data(withJSONObject: json)),
+                                lutA: base.lutA, lutS: base.lutS, lutC: base.lutC)
+        }
+        // a pale sky with one darker cloud, over a dark tree line
+        let e = CGRect(x: 0, y: 0, width: 600, height: 300)
+        func fill(_ v: Double, _ r: CGRect) -> CIImage { CIImage(color: CIColor(red: v, green: v, blue: v, colorSpace: lin)!).cropped(to: r) }
+        let scene = fill(0.02, CGRect(x: 0, y: 0, width: 600, height: 100))
+            .composited(over: fill(0.6, CGRect(x: 100, y: 170, width: 60, height: 60))).composited(over: fill(0.75, e))
+        func read(_ f: PhysicalFilm, _ x: Int, _ y: Int) -> Double {
+            let out = f.develop(scene, micronsPerPixel: 30, grain: 0, seed: 1, context: ctx, labCorrection: false)
+            var px = [Float](repeating: 0, count: 4)
+            ctx.render(out, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: x, y: y, width: 1, height: 1), format: .RGBAf, colorSpace: lin)
+            return Double(px[1])
+        }
+        let off = try made(0), on = try made(1.2)
+        XCTAssertGreaterThan(read(on, 100 + 90, 200) - read(on, 130, 200), (read(off, 190, 200) - read(off, 130, 200)) * 1.2, "the cloud shows more")
+        XCTAssertEqual(read(on, 450, 110), read(off, 450, 110), accuracy: 0.02, "no glow above the trees")
+        XCTAssertEqual(read(on, 450, 50), read(off, 450, 50), accuracy: 0.002, "the trees are as they were")
+    }
+
+    /// Gold 200 with some constants changed, and the green of single pixels of what it makes of a scene.
+    private func varied(_ changes: [String: Any]) throws -> PhysicalFilm {
+        let base = try film, url = try XCTUnwrap(Bundle.main.url(forResource: "gold200", withExtension: "json"))
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        for (k, v) in changes { json[k] = v }
+        return PhysicalFilm(c: try JSONDecoder().decode(PhysicalFilm.Constants.self, from: JSONSerialization.data(withJSONObject: json)),
+                            lutA: base.lutA, lutS: base.lutS, lutC: base.lutC)
+    }
+    private func pixels(_ f: PhysicalFilm, _ scene: CIImage, _ at: [(Int, Int)], daylight: Double = 1, clip: Double? = nil) -> [SIMD3<Double>] {
+        let ctx = CIContext(options: [.workingColorSpace: lin])
+        let out = f.develop(scene, micronsPerPixel: 30, grain: 0, seed: 1, context: ctx, labCorrection: false, clipLuminance: clip, daylight: daylight)
+        return at.map { x, y in
+            var px = [Float](repeating: 0, count: 4)
+            ctx.render(out, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: x, y: y, width: 1, height: 1), format: .RGBAf, colorSpace: lin)
+            return SIMD3(Double(px[0]), Double(px[1]), Double(px[2]))
+        }
+    }
+    private func fill(_ v: Double, _ r: CGRect) -> CIImage { CIImage(color: CIColor(red: v, green: v, blue: v, colorSpace: lin)!).cropped(to: r) }
+
+    /// A backlit frame: the ground is lifted as before, the grey of the clouds isn't lifted with it.
+    func testBacklitSkyKeepsItsTone() throws {
+        // dark ground under white cloud with a big grey patch in it
+        let scene = fill(0.12, CGRect(x: 0, y: 0, width: 600, height: 340)).composited(over: fill(0.7, CGRect(x: 200, y: 420, width: 200, height: 120)))
+            .composited(over: fill(3, CGRect(x: 0, y: 0, width: 600, height: 600)))
+        let at = [(300, 60), (300, 480), (60, 560)]
+        let off = pixels(try varied(["skyHold": 0]), scene, at), on = pixels(try varied(["skyHold": 0.7]), scene, at)
+        XCTAssertEqual(on[0].y, off[0].y, accuracy: 0.01, "the ground")
+        XCTAssertLessThan(on[1].y, off[1].y * 0.93, "the grey cloud")
+        XCTAssertEqual(on[2].y, off[2].y, accuracy: 0.02, "the white cloud")
+    }
+
+    /// The sun glinting off a car roof leaves no orange blob; a lamp in the evening glows as it did.
+    func testSunGlintsDontGlowLikeLamps() throws {
+        let scene = fill(6, CGRect(x: 298, y: 298, width: 5, height: 5)).composited(over: fill(0.15, CGRect(x: 0, y: 0, width: 600, height: 600)))
+        let full = try varied(["sunBoost": 1]), less = try varied(["sunBoost": 0.15]), at = [(300, 308), (300, 60)]
+        func glow(_ f: PhysicalFilm, _ daylight: Double) -> Double { let p = pixels(f, scene, at, daylight: daylight, clip: 6); return p[0].x - p[1].x }
+        XCTAssertGreaterThan(glow(full, 1), 0.02)
+        XCTAssertLessThan(glow(less, 1), glow(full, 1) * 0.5)
+        XCTAssertEqual(glow(less, 0), glow(full, 0), accuracy: 0.001)
+    }
+
+    /// Grain past the film's own is held back on a plain, mid-dark wall; at real strength, in texture, in the lights and in deep shadow it isn't.
+    func testPlainWallsTakeLessOfTheExtraGrain() throws {
+        let f = try varied(["plainHold": 0.8]), r = CGRect(x: 0, y: 0, width: 400, height: 400)
+        XCTAssertEqual(f.c.plainGrain(asked: 1), 1); XCTAssertEqual(f.c.plainGrain(asked: 0.5), 1)
+        XCTAssertEqual(f.c.plainGrain(asked: 1.5) * 1.5, 1.1, accuracy: 0.001)
+        let steps = stride(from: 0.5, through: 4, by: 0.1).map { f.c.plainGrain(asked: $0) * $0 }
+        XCTAssertTrue(zip(steps, steps.dropFirst()).allSatisfy { $0 < $1 }, "more is still more")
+        let ctx = CIContext(options: [.workingColorSpace: NSNull()])
+        func weight(_ tone: CIImage) -> Double {
+            var px = [Float](repeating: 0, count: 4)
+            ctx.render(f.plainWeight(tone, um: 10, kept: 0.7, extent: r), toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 200, y: 200, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+            return Double(px[0])
+        }
+        func flat(_ v: Double) -> CIImage { CIImage(color: CIColor(red: v, green: v, blue: v)).cropped(to: r) }
+        XCTAssertEqual(weight(flat(0.42)), 0.7, accuracy: 0.02, "a plain wall")
+        XCTAssertEqual(weight(flat(0.85)), 1, accuracy: 0.01, "a white wall"); XCTAssertEqual(weight(flat(0.1)), 1, accuracy: 0.01, "deep shadow")
+        let checks = CIFilter(name: "CICheckerboardGenerator", parameters: ["inputWidth": 6, "inputColor0": CIColor(red: 0.36, green: 0.36, blue: 0.36), "inputColor1": CIColor(red: 0.48, green: 0.48, blue: 0.48)])!.outputImage!.cropped(to: r)
+        XCTAssertEqual(weight(checks), 1, accuracy: 0.02, "texture")
+    }
+
+    /// A green tinge in a grey is a cast: it's eased, not brought out. Grass, warm and cool greys stay, and colours don't jump as they strengthen.
+    func testGreenTingeInGreysIsNotBroughtOut() {
+        var off = PhysicalFilm.Tint(); off.vibrance = 0.5
+        var on = off; on.greyGreen = 0.65
+        XCTAssertLessThan(off.applyLab(55, -2, 2).0, -2.05); XCTAssertGreaterThan(on.applyLab(55, -2, 2).0, -1.2)
+        for (a, b) in [(-9.0, 16.0), (2, 3), (0, 5), (-3, -8)] {
+            let x = off.applyLab(55, a, b), y = on.applyLab(55, a, b)
+            XCTAssertEqual(x.0, y.0, accuracy: 0.01); XCTAssertEqual(x.1, y.1, accuracy: 0.01)
+        }
+        let run = stride(from: 0.0, through: 30, by: 0.5).map { on.applyLab(55, -0.6 * $0, 0.8 * $0).0 }
+        XCTAssertTrue(zip(run, run.dropFirst()).allSatisfy { $0 > $1 - 0.05 })
+    }
+
+    /// Strong blue fades as the sky gets lighter; weak or deep blues and every other colour stay, and no two strengths change places.
+    func testBrightBluesFade() {
+        var t = PhysicalFilm.Tint(); t.skyTurn = 0.001; t.skyPale = 0.65
+        func chroma(_ l: Double, _ c: Double, _ h: Double) -> Double {
+            let r = t.deepen(l, c * cos(h * .pi / 180), c * sin(h * .pi / 180)); return (r.1 * r.1 + r.2 * r.2).squareRoot()
+        }
+        XCTAssertLessThan(chroma(75, 34, -110), 28); XCTAssertLessThan(chroma(85, 30, -110), chroma(75, 30, -110))
+        XCTAssertEqual(chroma(75, 14, -110), 14, accuracy: 0.01); XCTAssertEqual(chroma(40, 45, -110), 45, accuracy: 0.01)
+        for h in [30.0, 80, 130, -30] { XCTAssertEqual(chroma(75, 34, h), 34, accuracy: 0.01) }
+        let run = stride(from: 0.0, through: 60, by: 1).map { chroma(75, $0, -110) }
+        XCTAssertTrue(zip(run, run.dropFirst()).allSatisfy { $0 < $1 })
+    }
+
+    /// The lab's colour drifts slowly along a roll: frames seconds apart match, frames hours apart need not, and it never goes further.
+    func testRollDriftIsSharedByNeighbours() {
+        let start: UInt64 = 1_797_629_500_000
+        var warm: [Double] = []
+        for i in 0..<500 {
+            let t = start + UInt64(i) * 3_600_000, a = PhysicalFilm.rollDrift(t), b = PhysicalFilm.rollDrift(t + 5000)
+            XCTAssertEqual(a.warm, b.warm, accuracy: 0.03); XCTAssertEqual(a.tint, b.tint, accuracy: 0.03)
+            XCTAssertLessThanOrEqual(max(abs(a.warm), abs(a.tint)), 1)
+            warm.append(a.warm)
+        }
+        let mean = warm.reduce(0, +) / 500, spread = (warm.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / 500).squareRoot()
+        XCTAssertEqual(mean, 0, accuracy: 0.07); XCTAssertGreaterThan(spread, 0.25)
+    }
+
+    /// Bare branches thin enough to read pale against a pale sky are not cloud: the cloud step must not sink them into a grey fog.
+    func testSkyToneLeavesFineTwigsAlone() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), base = try film
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "gold200", withExtension: "json"))
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        func made(_ k: Double) throws -> PhysicalFilm {
+            json["skyTone"] = k
+            return PhysicalFilm(c: try JSONDecoder().decode(PhysicalFilm.Constants.self, from: JSONSerialization.data(withJSONObject: json)),
+                                lutA: base.lutA, lutS: base.lutS, lutC: base.lutC)
+        }
+        func fill(_ v: Double, _ r: CGRect) -> CIImage { CIImage(color: CIColor(red: v, green: v, blue: v, colorSpace: lin)!).cropped(to: r) }
+        // a crown of twigs, two pixels in every six, under a pale sky
+        let e = CGRect(x: 0, y: 0, width: 600, height: 300)
+        var scene = fill(0.75, e)
+        for x in stride(from: 200, to: 400, by: 6) { scene = fill(0.3, CGRect(x: x, y: 0, width: 2, height: 150)).composited(over: scene) }
+        func crown(_ f: PhysicalFilm) -> Double {
+            let out = f.develop(scene, micronsPerPixel: 30, grain: 0, seed: 1, context: ctx, labCorrection: false)
+            let mean = out.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(x: 260, y: 90, z: 78, w: 40)])
+            var px = [Float](repeating: 0, count: 4)
+            ctx.render(mean, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBAf, colorSpace: lin)
+            return Double(px[1])
+        }
+        let off = crown(try made(0)), on = crown(try made(1.2))
+        XCTAssertGreaterThan(on, off * 0.96, "twigs keep the light they had")
+    }
+
+    /// A render the GPU dropped reads back as zeros (or stays unwritten): taken for real, the grain was then printed many times too strong.
+    func testDroppedReadbackIsNotTakenForPixels() throws {
+        XCTAssertFalse(PhysicalFilm.rendered([Float](repeating: 0, count: 400)))
+        XCTAssertFalse(PhysicalFilm.rendered([Float](repeating: .nan, count: 400)))
+        let ctx = CIContext(options: [.workingColorSpace: lin])
+        let grey = CIImage(color: CIColor(red: 0.25, green: 0.5, blue: 0.75, colorSpace: lin)!).cropped(to: CGRect(x: 0, y: 0, width: 20, height: 10))
+        let px = try XCTUnwrap(PhysicalFilm.readBack(grey, grey.extent, context: ctx))
+        XCTAssertEqual(px.count, 800); XCTAssertEqual(px[1], 0.5, accuracy: 0.01)
+        // nothing there at all: no answer rather than zeros
+        XCTAssertNil(PhysicalFilm.readBack(CIImage.empty(), grey.extent, context: ctx))
+    }
+
+    /// Weak blues on branches turn grey; the blue of paint or cloth, and warm colours, stay.
+    func testTwigBlueSparesStrongAndWarmColours() throws {
+        let n = 33, cube = PhysicalFilm.twigBlueCube(0.6, dimension: n)
+        let v = cube.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        func out(_ r: Int, _ g: Int, _ b: Int) -> [Float] { let o = ((b * n + g) * n + r) * 4; return [v[o], v[o + 1], v[o + 2]] }
+        func moved(_ r: Int, _ g: Int, _ b: Int) -> Float { let o = out(r, g, b); return max(abs(o[0] - Float(r) / 32), abs(o[1] - Float(g) / 32), abs(o[2] - Float(b) / 32)) }
+        let twig = out(12, 13, 16)
+        XCTAssertLessThan(twig[2] - twig[0], 0.6 * 4 / 32, "a bluish branch loses much of its blue")
+        XCTAssertLessThan(moved(4, 8, 28), 0.02, "strong blue stays")
+        XCTAssertLessThan(moved(20, 14, 8), 0.01, "brown stays")
+    }
+
+    /// The daylight lift brightens the mid-tones and leaves deep shadows down.
+    func testLiftLeavesDeepShadowsDown() throws {
+        XCTAssertGreaterThan(PhysicalFilm.liftWeight(0.12, toe: 0.06), 0.6)
+        XCTAssertLessThan(PhysicalFilm.liftWeight(0.01, toe: 0.06), 0.1)
+        // at its strongest the lift still brightens steadily: if it bent back, soft edges against a sky would show contour lines
+        let most = try XCTUnwrap(PhysicalFilm.load("gold200")?.c.midLiftMax)
+        let lifted = stride(from: 0.02, through: 1, by: 0.01).map { $0 * pow(most, PhysicalFilm.liftWeight($0, toe: 0.06)) }
+        XCTAssertTrue(zip(lifted, lifted.dropFirst()).allSatisfy { $0 < $1 })
+    }
+
+    /// The slider is the grain's real strength up to 1.5, and still reaches the pushed look at the top.
+    func testGrainSliderStaysRealUntilTheTop() {
+        for s in [0, 0.5, 1, 1.25, 1.5] { XCTAssertEqual(FilmPipeline.physicalGrain(slider: s), s, accuracy: 1e-9) }
+        XCTAssertEqual(FilmPipeline.physicalGrain(slider: 2), 4, accuracy: 1e-9)
+    }
+
+    /// A dim scene can't push a high grain setting past 4x real grain, and the grain's colour stops growing at 2x.
+    func testStrongGrainStopsGrowing() throws {
+        let k = try film.c
+        XCTAssertEqual(k.grainStrength(asked: 1, underexposure: 0), 1, accuracy: 1e-9)
+        XCTAssertEqual(k.grainStrength(asked: 1, underexposure: 2), 2, accuracy: 1e-9)
+        XCTAssertEqual(k.grainStrength(asked: 4, underexposure: 2), 4, accuracy: 1e-9)
+        XCTAssertEqual(k.grainStrength(asked: 6, underexposure: 2), 6, accuracy: 1e-9)
+        XCTAssertEqual(k.grainColourKept(2), 1, accuracy: 1e-9)
+        XCTAssertEqual(k.grainColourKept(4), 0.5, accuracy: 1e-9)
+    }
+
+    /// No stretch of grain comes back elsewhere in the photo, and it keeps its strength across the joins.
+    func testGrainNeverRepeats() {
+        var r = SystemRandomNumberGenerator()
+        let n = 640, w = 1500, h = 700
+        let swatch = (0..<(n * n)).map { _ in SIMD4<Float>(repeating: Float.random(in: -1.7320508...1.7320508, using: &r)) }
+        let d = PhysicalFilm.quilt(swatch, side: n, width: w, height: h, seed: 7)
+        XCTAssertEqual(d, PhysicalFilm.quilt(swatch, side: n, width: w, height: h, seed: 7))
+        XCTAssertNotEqual(d, PhysicalFilm.quilt(swatch, side: n, width: w, height: h, seed: 8))
+        let g = stride(from: 0, to: d.count, by: 4).map { (Float(d[$0]) - 128) / 32 }
+        // strength column by column: joins included
+        for x in stride(from: 0, to: w, by: 7) {
+            let v = (0..<h).map { g[$0 * w + x] }.reduce(0) { $0 + $1 * $1 } / Float(h)
+            XCTAssertEqual(v, 1, accuracy: 0.25, "column \(x)")
+        }
+        // likeness to itself moved sideways or down, at every distance up to 700 (a tiled texture scores 0.3-1 at its period)
+        for s in 8..<700 {
+            var across: Float = 0, down: Float = 0, m = 0
+            for i in stride(from: 0, to: (h - 1) * w, by: 13) {
+                let x = i % w, y = i / w
+                if x + s < w { across += g[i] * g[i + s] }
+                if y + s < h { down += g[i] * g[i + s * w] }
+                m += 1
+            }
+            XCTAssertLessThan(abs(across) / Float(m), 0.15, "\(s) across"); XCTAssertLessThan(abs(down) / Float(m), 0.15, "\(s) down")
+        }
+    }
+
+    /// Daylight: a stopped-down lens, so an edge is crisper than the same scene shot wide open under a lamp or in dim light.
+    func testDaylightLensIsSharper() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), film = try film, e = CGRect(x: 0, y: 0, width: 256, height: 64)
+        func grey(_ v: Double, _ r: CGRect) -> CIImage { CIImage(color: CIColor(red: v, green: v, blue: v, alpha: 1, colorSpace: lin)!).cropped(to: r) }
+        let scene = grey(0.5, CGRect(x: 128, y: 0, width: 128, height: 64)).composited(over: grey(0.05, e))
+        func slope(under: Double, daylight: Double) -> Float {
+            let out = film.develop(scene, micronsPerPixel: 9, grain: 0, seed: 1, context: ctx, labCorrection: false, autoLevel: false,
+                                   underexposure: under, daylight: daylight)
+            var px = [Float](repeating: 0, count: 256 * 4)
+            ctx.render(out, toBitmap: &px, rowBytes: 256 * 16, bounds: CGRect(x: 0, y: 32, width: 256, height: 1), format: .RGBAf, colorSpace: lin)
+            let g = (0..<256).map { px[$0 * 4 + 1] }
+            return (100..<156).map { g[$0 + 1] - g[$0] }.max()! / (g[250] - g[5])
+        }
+        let sun = slope(under: 0, daylight: 1), lamp = slope(under: 0, daylight: 0), dim = slope(under: 1, daylight: 1)
+        XCTAssertGreaterThan(sun, lamp * 1.15); XCTAssertGreaterThan(sun, dim * 1.1)
+    }
+
     func testLabCorrectionLeavesNeutralsAlone() throws {
         let f = try film.labFiltration(logH: Array(repeating: [Float(-1.14), -1.14, -1.14, 1], count: 400).flatMap { $0 }, count: 400)
         for v in f { XCTAssertEqual(v, 0, accuracy: 0.001) }
@@ -1117,6 +1748,22 @@ final class PhysicalFilmTests: XCTestCase {
             for v in [green(i, 150), green(399 - i, 150), green(200, i), green(200, 299 - i)] {
                 XCTAssertEqual(v, green(200, 150), accuracy: 0.01, "\(i) px from the edge")
             }
+        }
+    }
+
+    /// Warm shadows lose their brown toward black, as real Gold 200 scans do; mid-tones, cool shadows, greys and
+    /// brightness are left alone.
+    func testWarmShadowsGoNeutral() throws {
+        let keep = try XCTUnwrap(film.c.shadowWarmth)
+        let n = 33, plain = PhysicalFilm.liftCube(1), fixed = PhysicalFilm.liftCube(1, shadowWarmth: keep)
+        func at(_ d: Data, _ r: Int, _ g: Int, _ b: Int) -> [Double] {
+            d.withUnsafeBytes { p in (0..<3).map { Double(p.bindMemory(to: Float.self)[((b * n + g) * n + r) * 4 + $0]) } }
+        }
+        func warmth(_ v: [Double]) -> Double { v[0] - v[2] }
+        XCTAssertLessThan(warmth(at(fixed, 6, 4, 2)), 0.75 * warmth(at(plain, 6, 4, 2)), "dark brown fades")
+        XCTAssertGreaterThan(warmth(at(fixed, 6, 4, 2)), 0, "but never turns blue")
+        for (r, g, b) in [(22, 18, 13), (2, 4, 6), (4, 4, 4), (0, 0, 0)] {
+            for (x, y) in zip(at(fixed, r, g, b), at(plain, r, g, b)) { XCTAssertEqual(x, y, accuracy: 0.002, "\(r) \(g) \(b)") }
         }
     }
 
