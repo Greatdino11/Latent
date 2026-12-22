@@ -1327,6 +1327,10 @@
  "skyMatch": 1,
  "fringeReach": 4000,
  "skyTone": 1.2,
+ "lampRolloff": [
+  1.0,
+  0.35
+ ],
  "lampHighlight": [
   88,
   0.7

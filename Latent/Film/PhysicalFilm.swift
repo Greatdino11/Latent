@@ -47,6 +47,7 @@ struct PhysicalFilm {
         let highlightTarget: Double?           // L* the brightest areas of a daylight print head for
         let lampHighlight: [Double]?           // the same two (target, share) under a warm lamp
         let highlightRaise: Double?            // share of the way there they are brought (at most 9 L*)
+        let lampRolloff: [Double]?             // under a lamp: scene light (x the negative's unit) where highlights start to ease, and the power past it
         let paperWhite: Double?                // L* of blank white: real scans stop short of 100
         let redDensity: Double?                // how much darker and warmer strong reds print (1 = fitted to scans)
         let lampWhites: Double?                // under a lamp, how much of its colour pale things lose
@@ -257,12 +258,32 @@ struct PhysicalFilm {
             img = matrix(add(glow, onto: img), scale: h.map { 1 / (1 + $0 * surfaces) }, bias: [0, 0, 0])
         }
 
+        // Under a lamp the print reached paper white at 4-6x mid grey, though the negative holds tone to 16x: a lit wall or desk near
+        // the lamp burnt out flat (23% of lamp photos, 7% of scans). Bright light there is eased toward the film's straight part, by
+        // its luminance, so its colour and everything darker stay.
+        var unrolled: CIImage?                 // the light before that: the lab sets the frame's brightness from it, or skin beside a lamp printed paler
+        // Warm light only: a neutral lamp can't be told from sun coming into a dark room, whose whites this turned grey (lost 0-2 blind).
+        let lit = 1 - min(1, max(0, daylight))
+        if let roll = c.lampRolloff, roll.count == 2, let clip = clipLuminance, clip > 0, lit > 0.01 {
+            let power = 1 - (1 - roll[1]) * lit, knee = roll[0] * clip / 15
+            let luma = [0.2126, 0.7152, 0.0722].map { $0 / knee }
+            let gain = matrix(colorMatrix(img, rows: [luma, luma, luma]).applyingFilter("CIColorClamp", parameters: [
+                    "inputMinComponents": CIVector(x: 0, y: 0, z: 0, w: 0), "inputMaxComponents": CIVector(x: 64, y: 64, z: 64, w: 1)])
+                .applyingFilter("CIGammaAdjust", parameters: ["inputPower": 2]), scale: [1, 1, 1], bias: [1, 1, 1])
+                .applyingFilter("CIGammaAdjust", parameters: ["inputPower": (power - 1) / 2])
+            unrolled = img
+            img = img.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: gain]).cropped(to: extent)
+        }
+
         // Table A: scene light -> log exposure of each layer (spectral: the light's estimated spectrum through
         // Gold 200's measured sensitivities). Input encoded like Latent's negatives: (scene / 16) ^ 0.25.
         let lh0 = c.logH[0], lhR = c.logH[1] - c.logH[0]
-        var logH = matrix(cube(clamp01(img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -log2(c.sceneMax)]))
-                                .applyingFilter("CIGammaAdjust", parameters: ["inputPower": 0.25]), lutA, c.lutDimension),
-                          scale: [lhR, lhR, lhR], bias: [lh0, lh0, lh0])
+        let exposed = { (light: CIImage) -> CIImage in
+            matrix(cube(clamp01(light.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -log2(c.sceneMax)]))
+                            .applyingFilter("CIGammaAdjust", parameters: ["inputPower": 0.25]), lutA, c.lutDimension),
+                   scale: [lhR, lhR, lhR], bias: [lh0, lh0, lh0])
+        }
+        var logH = exposed(img)
         // Light spreads sideways inside each layer, the red (deepest) layer most.
         logH = perChannelBlur(logH, sigmas: c.layerMicrons.map { $0 / um }, extent: extent)
         if stopAfter == 1 { return logH }
@@ -270,22 +291,26 @@ struct PhysicalFilm {
         // Development. Inhibitors released where a layer develops hold back the others (interimage: more accurate
         // colour) and the same layer nearby (adjacency: edges sharpen). Both act on log exposure within the range
         // where development happens.
-        let n = logH.applyingFilter("CIColorClamp", parameters: [
-            "inputMinComponents": CIVector(x: c.toe, y: c.toe, z: c.toe, w: 0),
-            "inputMaxComponents": CIVector(x: c.shoulder, y: c.shoulder, z: c.shoulder, w: 1)])
-        let near = blur(n, sigma: c.interimageReachMicrons / um, extent: extent)
-        let wide = blur(n, sigma: c.adjacencyReachMicrons / um, extent: extent)
-        let inter = colorMatrix(near, rows: c.interimage.map { $0.map { -$0 } })
-        let edges = add(colorMatrix(n, rows: diag(c.adjacency)), onto: colorMatrix(wide, rows: diag(-c.adjacency)))
-        logH = add(edges, onto: add(inter, onto: logH))
-
-        logH = logH.cropped(to: extent)
+        let developed = { (logH: CIImage) -> CIImage in
+            let n = logH.applyingFilter("CIColorClamp", parameters: [
+                "inputMinComponents": CIVector(x: c.toe, y: c.toe, z: c.toe, w: 0),
+                "inputMaxComponents": CIVector(x: c.shoulder, y: c.shoulder, z: c.shoulder, w: 1)])
+            let near = blur(n, sigma: c.interimageReachMicrons / um, extent: extent)
+            let wide = blur(n, sigma: c.adjacencyReachMicrons / um, extent: extent)
+            let inter = colorMatrix(near, rows: c.interimage.map { $0.map { -$0 } })
+            let edges = add(colorMatrix(n, rows: diag(c.adjacency)), onto: colorMatrix(wide, rows: diag(-c.adjacency)))
+            return add(edges, onto: add(inter, onto: logH)).cropped(to: extent)
+        }
+        logH = developed(logH)
+        let metered = unrolled.map { developed(exposed($0)) }
         if stopAfter == 2 { return logH }
 
         // Table S: the scanner reads the negative through narrow red, green and blue LEDs (density per channel).
         let d0 = c.scanDensity[0], dR = c.scanDensity[1] - c.scanDensity[0]
-        let readEncoded = cube(clamp01(matrix(logH, scale: [1 / lhR, 1 / lhR, 1 / lhR],
-                                              bias: [-lh0 / lhR, -lh0 / lhR, -lh0 / lhR])), lutS, c.scanDimension)
+        let scannedDensity = { (logH: CIImage) -> CIImage in
+            cube(clamp01(matrix(logH, scale: [1 / lhR, 1 / lhR, 1 / lhR], bias: [-lh0 / lhR, -lh0 / lhR, -lh0 / lhR])), lutS, c.scanDimension)
+        }
+        let readEncoded = scannedDensity(logH)
         if stopAfter == 3 { return readEncoded }
         var read = matrix(readEncoded, scale: [dR, dR, dR], bias: [d0, d0, d0])
         // Grain lives in the developed dye: zero-mean noise in the density the scanner reads (so its strength never
@@ -372,7 +397,7 @@ struct PhysicalFilm {
         // Measured as if normally exposed: a film camera's underexposure thins the negative, and the toe squeezes each
         // layer's density differently (under a warm lamp: red least, blue most), so measuring the thin negative would
         // take out the lamp's red but not its yellow and turn the frame olive.
-        var f = labCorrection ? labFiltration(logH, context: context, shift: underexposure * log10(2)) : [0, 0, 0]
+        var f = labCorrection ? labFiltration(metered ?? logH, context: context, shift: underexposure * log10(2)) : [0, 0, 0]
         // The light, not the frame's colours, sets the correction, as a lab printing a roll at one setting: what
         // lifts a grey card under this light to grey. Measured from the frame alone, a room full of warm wood or a
         // frame of dry grass read as a warmer light, and the same lamp printed differently shot to shot. The frame's
@@ -454,7 +479,8 @@ struct PhysicalFilm {
             return clamp01(add(paperGrain(weight), onto: out))
         }
         // Auto level: the scanner puts the frame's brightest areas near white and its darkest near black.
-        guard autoLevel, let levels = levels(toEncoded(read, 1).cropped(to: extent), curve: curve, style: style, base: f.map { -$0 },
+        let meterRead = metered.map { matrix(scannedDensity($0), scale: [dR, dR, dR], bias: (0..<3).map { d0 - f[$0] }) } ?? read
+        guard autoLevel, let levels = levels(toEncoded(meterRead, 1).cropped(to: extent), curve: curve, style: style, base: f.map { -$0 },
                                                   grainSD: grain > 0.001 ? c.grainRMS * grain * c.scanPixelMicrons / um * scanGain(um)
                                                       * (grainTexture != nil ? c.grainTextureGain ?? 1 : 1) : 0,
                                                   underexposure: underexposure, daylight: daylight, context: context) else {

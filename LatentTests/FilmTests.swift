@@ -1549,6 +1549,19 @@ final class PhysicalFilmTests: XCTestCase {
         XCTAssertEqual(glow(less, 0), glow(full, 0), accuracy: 0.001)
     }
 
+    /// A wall lit by a lamp keeps the tone its negative holds: brighter still prints brighter. The room and daylight are as they were.
+    func testLampLitWallKeepsItsTone() throws {
+        // (small, as in a photo: a lit half of the frame is held down by the auto level and never burnt out)
+        let scene = fill(5, CGRect(x: 100, y: 400, width: 60, height: 60)).composited(over: fill(14, CGRect(x: 400, y: 400, width: 60, height: 60)))
+            .composited(over: fill(0.1, CGRect(x: 0, y: 0, width: 600, height: 600)))
+        let off = try varied(["lampRolloff": NSNull()]), on = try varied(["lampRolloff": [1.0, 0.35]]), at = [(130, 430), (430, 430), (300, 60)]
+        let was = pixels(off, scene, at, daylight: 0, clip: 15), now = pixels(on, scene, at, daylight: 0, clip: 15)
+        XCTAssertGreaterThan(now[1].y - now[0].y, was[1].y - was[0].y + 0.02, "tone between the lit parts: \(was) \(now)")
+        XCTAssertLessThan(now[0].y, was[0].y)
+        XCTAssertEqual(now[2].y, was[2].y, accuracy: 0.01, "the room")
+        XCTAssertEqual(pixels(on, scene, at, clip: 15)[0].y, pixels(off, scene, at, clip: 15)[0].y, accuracy: 0.0005, "daylight")
+    }
+
     /// Grain past the film's own is held back on a plain, mid-dark wall; at real strength, in texture, in the lights and in deep shadow it isn't.
     func testPlainWallsTakeLessOfTheExtraGrain() throws {
         let f = try varied(["plainHold": 0.8]), r = CGRect(x: 0, y: 0, width: 400, height: 400)

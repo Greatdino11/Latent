@@ -90,6 +90,9 @@ consts = {
     # Highlights (Swift only): the brightest 2% sit near L* 94 in daylight scans and 89 indoors, never under 80; steady gain and
     # skyCap left dull frames at 61-87, while others clipped to a flat 100 that scans (top 95-97) hardly ever show.
     'highlightTarget': 97, 'highlightRaise': 1.0, 'lampHighlight': [88, 0.7], 'paperWhite': 97,
+    # Lamp light (Swift only): the print hit paper white at 4-6x mid grey while the negative holds tone to 16x, so lit walls and desks
+    # burnt out flat. Past 1x, light under a lamp now grows as its 0.35 power. At 0.2 the whites went dingy, at 0.5 little changed.
+    'lampRolloff': [1.0, 0.35],
     # Strong reds (Swift only): darker, and leaning to orange as they lighten. 11 real scans hold them at L* 20-45, chroma
     # 35-50; the model printed berries at L* 45-60, chroma 70-90, turning pink. lampWhites: under a lamp, white things lose
     # part of their yellow and light oranges lean to gold, not salmon.
