@@ -2,9 +2,13 @@
 
 An iPhone camera that works like a film camera. You choose a film, take the photo without seeing the effect, and watch it develop. Latent keeps a digital "negative" of every frame, so you can print it again on a different film later.
 
-![Three screens from Latent: the camera with a row of film stocks under the viewfinder, a frame being developed on a film called Peach, and a roll of 27 frames.](docs/app.png)
+![One photo of pine trees, a red crane and a campus building, cut into seven strips that are each printed on a different film: Press, Twilight, Gold 200, Slide, Memory, Umber and Cross.](docs/films.jpg)
+
+<sub>One photo I took with Latent, printed on seven of its films.</sub>
 
 Latent has 27 films. Most are looks tuned by eye, and two (Street and Memory) are fitted to color data Fujifilm publishes. One goes much further: **Physical Gold is a simulation of Kodak Gold 200**, built from the film's own datasheet.
+
+![Three screens from Latent: the camera with a row of film stocks under the viewfinder, a frame being developed on a film called Peach, and a roll of 27 frames.](docs/app.png)
 
 ## Simulating a real film
 
@@ -23,6 +27,8 @@ flowchart LR
 - **The heavy math runs ahead of time.** A Python model ([`tools/film`](tools/film)) works with full light spectra and bakes the result into lookup tables. The app runs those on the phone's GPU, along with the steps that depend on neighboring pixels, such as grain, halation and edge effects ([`PhysicalFilm.swift`](Latent/Film/PhysicalFilm.swift)).
 - **It was tuned against real film**: matched film and digital shots of the same scenes, and several hundred lab scans.
 
+![The same photo twice: on Gold, a softer look tuned by eye, and on Physical Gold, which has brighter highlights, stronger color and visible grain.](docs/gold.jpg)
+
 ### Can you tell it from real film?
 
 Sometimes. I trained a small classifier to pick Latent's photos out from real Gold 200 scans, using scans I had kept aside and never tuned the film on. 50% would mean it can't tell. Real photographers get picked out too, because everyone has their own places and habits, so the fair target is their score.
@@ -38,9 +44,9 @@ In daylight the grain and the overall look fall within the range of real film. T
 
 ## The films
 
-The same generated test scene on all 27 films, developed by the app:
+The same photo on all 27 films, developed by the app:
 
-![A grid of the same drawn landscape printed on 27 film stocks, from warm Honey to black and white Press, with Gold 200 highlighted.](docs/stocks.jpg)
+![A grid of one photo of trees and a campus building, printed on all 27 films, from warm Honey to black and white Press, with Gold 200 highlighted.](docs/stocks.jpg)
 
 You can also make your own film, starting from any of these, with a live preview.
 
@@ -60,7 +66,7 @@ You need Xcode and iOS 17 or later.
 2. Under Signing, choose your team and change the bundle ID.
 3. Run it on an iPhone.
 
-The simulator has no camera, so the viewfinder shows the test scene above. Launch with `-demoRoll` to develop it on every film.
+The simulator has no camera, so the viewfinder shows a drawn test scene, the one in the screenshots. Launch with `-demoRoll` to develop it on every film.
 
 > **Known issue:** in the iOS 18.2 simulator, developing a saved frame again gives a black picture. That simulator can't read back a full-size 10-bit HEIF it has just saved, even outside Latent. The negatives themselves are fine and open normally on a Mac. One of the 119 tests fails there for the same reason.
 
