@@ -10,10 +10,8 @@ permissions:
 
 jobs:
   test:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 60
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer   # Xcode 26 can't compile one of the tests
     steps:
       - uses: actions/checkout@v7
       - name: Pick a simulator

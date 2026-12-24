@@ -1258,7 +1258,14 @@ final class PhysicalFilmTests: XCTestCase {
                 ctx.render(out, toBitmap: &px, rowBytes: 160 * 16, bounds: e, format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
                 return px
             }
-            return (10..<60).flatMap { y in (16..<144).map { x in Double(px[1][(y * 160 + x) * 4 + 1] - px[0][(y * 160 + x) * 4 + 1]) } }
+            var added: [Double] = []
+            for y in 10..<60 {
+                for x in 16..<144 {
+                    let green = (y * 160 + x) * 4 + 1
+                    added.append(Double(px[1][green] - px[0][green]))
+                }
+            }
+            return added
         }
         let white = top(6, 0.18), mid = top(0.18, 6)
         func dot(_ a: [Double], _ b: [Double]) -> Double {
