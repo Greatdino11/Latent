@@ -1,92 +1,101 @@
 # Latent
 
-An original iOS film camera inspired by how **mood.camera** (Alex Fox) works: a point-and-shoot with no live
-filter preview, where each frame "develops" after you take it. All names, film looks, code and artwork here are new.
+An iPhone camera that works like a film camera. You choose a film, take the photo without seeing the effect, and watch it develop. Latent keeps a digital "negative" of every frame, so you can print it again on a different film later.
 
-## How this was derived
+![Three screens from Latent: the camera with a row of film stocks under the viewfinder, a frame being developed on a film called Peach, and a roll of 27 frames.](docs/app.png)
 
-mood.camera isn't installed on this Mac. App Store binaries are FairPlay-encrypted, and decrypting them would
-mean circumventing DRM, so the app's code was **not** decompiled. The feature set comes from its public App Store
-listing and a published review:
+Latent has 27 films. Most are looks tuned by eye, and two (Street and Memory) are fitted to color data Fujifilm publishes. One goes much further: **Physical Gold is a simulation of Kodak Gold 200**, built from the film's own datasheet.
 
-| Observed in public sources | How Latent does it |
+## Simulating a real film
+
+A filter changes the colors of a finished photo. Physical Gold starts from the light in the scene and follows it through the film, the developer and the lab scanner:
+
+```mermaid
+flowchart LR
+    A["Light from<br/>the RAW photo"] --> B["Lens<br/>flare, blur"]
+    B --> C["Film<br/>three color layers,<br/>halation"]
+    C --> D["Development<br/>layers affect each other,<br/>edges, grain"]
+    D --> E["Lab scanner<br/>color correction,<br/>auto level, sharpening"]
+    E --> F["Finished scan"]
+```
+
+- **The film's response comes from Kodak.** I digitized the curves in the Gold 200 datasheet (E-7022): how strongly each layer reacts to each wavelength, and how dense it gets with more light.
+- **The heavy math runs ahead of time.** A Python model ([`tools/film`](tools/film)) works with full light spectra and bakes the result into lookup tables. The app runs those on the phone's GPU, along with the steps that depend on neighboring pixels, such as grain, halation and edge effects ([`PhysicalFilm.swift`](Latent/Film/PhysicalFilm.swift)).
+- **It was tuned against real film**: matched film and digital shots of the same scenes, and several hundred lab scans.
+
+### Can you tell it from real film?
+
+Sometimes. I trained a small classifier to pick Latent's photos out from real Gold 200 scans, using scans I had kept aside and never tuned the film on. 50% would mean it can't tell. Real photographers get picked out too, because everyone has their own places and habits, so the fair target is their score.
+
+| How often it's picked out | Latent | Real photographers' film |
+|---|---|---|
+| **Daylight**, overall | 86% | 66–95% |
+| Daylight, grain only | 54% | 49–73% |
+| Daylight, color only | 88% | 72–78% |
+| **Indoor lamps**, overall | 97% | 84–86% |
+
+In daylight the grain and the overall look fall within the range of real film. The color doesn't yet, and lamp-lit rooms are still easy to spot. This is a small test, with four photographers in daylight and two under lamps (22 December 2026).
+
+## The films
+
+The same generated test scene on all 27 films, developed by the app:
+
+![A grid of the same drawn landscape printed on 27 film stocks, from warm Honey to black and white Press, with Gold 200 highlighted.](docs/stocks.jpg)
+
+You can also make your own film, starting from any of these, with a live preview.
+
+## What else it does
+
+- **Capture:** ProRAW, 48 MP, single-frame Bayer RAW, long exposures, double exposures and stitched panoramas
+- **Develop again any time:** change the film, exposure, crop, grain, light leaks, date stamp or border from the saved negative
+- **Portraits:** depth is stored with the frame, so lens blur and focus can change later
+- **Around the phone:** Apple Watch shutter, Home Screen photo widget and Control Center button
+- **Photos library:** each frame stays one photo, updated in place when you develop it again
+
+## Run it
+
+You need Xcode and iOS 17 or later.
+
+1. Open `Latent.xcodeproj`.
+2. Under Signing, choose your team and change the bundle ID.
+3. Run it on an iPhone.
+
+The simulator has no camera, so the viewfinder shows the test scene above. Launch with `-demoRoll` to develop it on every film.
+
+> **Known issue:** in the iOS 18.2 simulator, developing a saved frame again gives a black picture. That simulator can't read back a full-size 10-bit HEIF it has just saved, even outside Latent. The negatives themselves are fine and open normally on a Mac. One of the 119 tests fails there for the same reason.
+
+<details>
+<summary><b>How the code is organized</b></summary>
+
+About 14,000 lines of Swift, plus 1,500 lines of Python for the film model.
+
+| Path | What's there |
 |---|---|
-| No live preview of the look; result revealed after capture | Plain viewfinder; roll thumbnail "develops" in over ~2.4 s |
-| 14 colour emulations, hide & reorder | 10 original stocks (8 colour, 2 B&W), hide / drag to reorder |
-| "Random" emulation mode from a chosen set | RANDOM chip + per-stock dice toggle for the pool |
-| Phone photos look over-processed | Shoots **Apple ProRAW** and decodes it neutrally (no local tone mapping, sharpening or boost curve); the stock's film curve does the tone |
-| Film grain modelled on development, adjustable | Midtone-weighted grain in gamma space, size per stock, global slider |
-| Halation from the brightest highlights (gain map) | Highlight mask → wide + tight blur → tinted glow; iOS 18 loads the HDR gain map |
-| Filmic, compressed dynamic range | `CIToneMapHeadroom` rolloff (iOS 18) + per-stock S-curve, black lift, white shoulder |
-| On-screen exposure dial | ±2 EV ruler in ⅓ stops, drives the sensor's exposure bias |
-| Multiple aspect ratios, optional grid & level | 3:2, 4:3, 1:1, 16:9, 65:24 pano; grid; CoreMotion level |
-| Default lens per focal length | Lens buttons from the virtual device's switch-over zooms (.5 / 1 / tele) |
-| (Requested) change the look afterwards | Every frame keeps a 10-bit "negative" (`<base>.neg.heic`) + recipe; re-develop on any stock from the roll |
-| Lens character | Bloom, softness, lateral chromatic aberration, lens-flare ghosts from bright point sources |
-| Custom frames added at capture | None / white / black print frame with stock caption |
-| Optionally save the original too | "Also save the original" setting |
+| `Latent/Camera/` | Capture with AVFoundation, long exposure, level, location |
+| `Latent/Film/` | The film engine: stocks, lookup tables, developing, Physical Gold, portraits, panoramas |
+| `Latent/Storage/` | The roll, negatives and recipes, and syncing with Photos |
+| `Latent/UI/` | Camera, roll, film editor and settings, in SwiftUI |
+| `LatentWatch/`, `LatentControls/` | Apple Watch app, widget and Control Center button |
+| `LatentTests/` | 119 tests |
+| `tools/film/` | The Python model of Kodak Gold 200 |
+| `tools/lookbook.sh` | Renders sample photos on every film, to compare looks before and after a change |
 
-Not built (paid-tier or larger features): portrait lens bokeh models, double exposure, custom preset editor, 24MP mode.
-Date stamp is an extra.
+The other films share one pipeline ([`Darkroom.swift`](Latent/Film/Darkroom.swift)), working on scene light: crop → exposure → color table and film curve → halation → bloom → softness → lens fringing → flare → vignette → grain → date stamp and border.
 
-## Using it
-
-- **Shoot:** shutter, or either volume button. Double-tap the viewfinder (or the top-right camera icon) for the front camera.
-- **Roll:** tap the thumbnail → newest frame full screen; swipe sideways, pinch/double-tap to zoom, swipe down for the grid.
-  Long-press in the grid (or the ✓ button) to select several frames: save, share, re-develop, delete.
-- **Develop afterwards** (from the frame's negative): FILM = stock + look strength, LIGHT = push/pull ±2 EV,
-  FRAME = re-crop (full frame or any ratio), date stamp, border. ••• ▸ Reprint applies current grain/halation/flare.
-- **Photos:** each frame is one asset, edited in place when re-developed; with "Keep the original underneath" the RAW
-  is the base image and Photos ▸ Revert returns it.
-- **Control Center / Lock Screen:** add the "Latent Camera" control (iOS 18) — `LatentControls/` widget extension.
-- **Portrait:** the person icon on the camera captures depth (instead of ProRAW); the roll's LENS tool sets the
-  lens (Classic, Bubble, Swirl), blur and focus afterwards. iPhone Portrait-mode photos you import keep their depth.
-- **Your own stocks:** Settings ▸ Stocks ▸ New stock — sliders on top of any stock with a live preview.
-- **Scan character:** light leaks, dust & scratches, and a 35mm sprocket border (Settings ▸ Finishing, or FRAME).
-- Settings also has: lens flare strength, per-stock look strength, location tagging, full-screen reveal, haptics,
-  film-advance sound, storage usage and discarding old negatives.
-
-## Development
-
-- **Tests:** `xcodebuild test -project Latent.xcodeproj -scheme Latent -destination 'platform=iOS Simulator,name=iPhone 16 Pro'`
-  (film curves, crop maths, old-recipe compatibility, negative round-trip, roll archive safety, EXIF dates).
-- **Lookbook:** `tools/lookbook.sh out.jpg [--raw]` renders sample photos (or `tools/lookbook-input/`) through
-  every stock in the Simulator and writes a contact sheet — run before and after a look change.
-- **Calibrating on real captures:** in the roll, ••• ▸ Share negative (or select several ▸ Share negatives), AirDrop
-  them here, put them in the app's `Documents/DemoNegatives/`, launch with `-demoNegatives`.
-- **Installing without a cable:** `./install-when-ready.sh` waits for the phone (e.g. on its Personal Hotspot) and
-  installs offline. `dist/Latent.ipa` is the same build for SideStore.
-- **Moving the roll** (e.g. to a SideStore install): Settings ▸ Storage ▸ Export roll / Import roll (`.latentroll`).
-
-## Layout
-
-```
-Latent/
-  App/        LatentApp (theme), AppModel (capture → develop → save)
-  Camera/     CameraController (AVFoundation), CameraPreview, LevelMonitor, SimulatedScene
-  Film/       FilmStock (looks), LUT (cube generator), Darkroom (develop actor, LUT cache, lab exposure, NegativeCodec),
-              FilmPipeline (Core Image stages), Finisher (date stamp, border, JPEG), DevelopTypes
-  Storage/    RollStore (roll, negatives, recipes, Photos linking, storage), RollArchive, Preferences
-  LatentTests/  unit tests      tools/  lookbook contact sheets
-  Shared/     OpenLatentIntent (used by the app and the control extension)
-  LatentControls/  iOS 18 Control Center / Lock Screen control
-  UI/         CameraScreen, Viewfinder, Controls (stock strip, EV dial, shutter, lenses), RollView, SettingsView
-```
-
-Pipeline (`Film/Darkroom.swift`), all from scene-linear light: crop → exposure → highlight mask → 64³ LUT
-(colour in linear, then per-channel log-exposure S-curves = the film's characteristic curve, lifted/tinted black,
-cream white; covers +5.5 stops) → halation → bloom → softness → chromatic aberration → flare → vignette → grain
-→ (date stamp / frame) → JPEG with original EXIF. Debug builds accept `-demoInput` to develop every image in the
-app's Documents/DemoInput on every stock.
-
-## Run
-
-Open `Latent.xcodeproj` in Xcode, pick your team under Signing, the bundle ID is `dev.latentcam.app11da0f` (change if you like), and run
-on an iPhone (iOS 17+). On the Simulator there is no camera, so the viewfinder shows a generated test scene and the
-shutter develops it. To develop that scene on every stock at launch (Debug builds only), pass the launch argument `-demoRoll`.
-
-Command line, without changing `xcode-select`:
+Run the tests:
 
 ```bash
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Latent.xcodeproj -scheme Latent -destination 'platform=iOS Simulator,name=iPhone 16 Pro' -derivedDataPath build/DerivedData build
+xcodebuild test -project Latent.xcodeproj -scheme Latent -destination 'platform=iOS Simulator,name=iPhone 16 Pro'
 ```
+
+`install-when-ready.sh` installs a build over Wi-Fi. Put your phone's device ID in a file named `.device` first (`xcrun devicectl list devices` shows it).
+
+</details>
+
+## Credits
+
+- [mood.camera](https://mood.camera) by Alex Fox inspired the idea of a camera with no live preview. Latent's code, film looks and artwork are its own.
+- Film data: Kodak Alaris datasheet E-7022. The matched film and digital scenes are from [gold200-dataset](https://github.com/DhaliwalX/gold200-dataset) by DhaliwalX (CC BY-SA 4.0). The grain texture is made from [Gold 200 scans](https://www.optik-oldschool.com/blogs/blog/kodak-gold-200-35mm-vs-120) shared by Optik Oldschool. Street and Memory are fitted to Fujifilm's published F-Log2 LUTs.
+- I built Latent with Claude (Anthropic) as a coding partner. Commits it helped with list it as co-author.
+
+Latent is a personal project and isn't affiliated with Kodak or Fujifilm.

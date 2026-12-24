@@ -15,3 +15,4 @@ docs-shadow-toe.jpg
 
 # Gold 200 benchmark inputs and outside renders (dataset RAWs are CC BY-SA, large)
 tools/benchmark/
+.device

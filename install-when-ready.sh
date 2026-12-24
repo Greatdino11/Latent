@@ -2,7 +2,8 @@
 # Waits for the iPhone to appear over the local network (e.g. Personal Hotspot), then installs and opens Latent.
 # Works without internet. Log: install-log.txt next to this script.
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
-DEVICE=00008120-001C152C0268C01E
+DEVICE=${LATENT_DEVICE:-$(cat "$(dirname "$0")/.device" 2>/dev/null)}   # your phone's ID, kept out of git
+[[ -z "$DEVICE" ]] && { echo "Put your phone's ID in .device (see: xcrun devicectl list devices)"; exit 1; }
 APP="$(dirname "$0")/build/DerivedData/Build/Products/Release-iphoneos/Latent.app"
 LOG="$(dirname "$0")/install-log.txt"
 echo "$(date '+%H:%M:%S') waiting for iPhone (up to 15 min)…" > "$LOG"

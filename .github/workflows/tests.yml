@@ -1,0 +1,30 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Pick a simulator
+        run: |
+          id=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          phones = [d["udid"] for r, ds in json.load(sys.stdin)["devices"].items() if "iOS" in r for d in ds if d["name"].startswith("iPhone")]
+          print(phones[-1])')
+          echo "SIMULATOR=$id" >> "$GITHUB_ENV"
+      # The skipped test reads back a full-size 10-bit HEIF, which the iOS 18.2 simulator returns as black (see the README).
+      - name: Test
+        run: >
+          xcodebuild test -project Latent.xcodeproj -scheme Latent
+          -destination "platform=iOS Simulator,id=$SIMULATOR"
+          -skip-testing:LatentTests/DetailTests/testCrispIsSharperAndNegativesKeepDetail
+          CODE_SIGNING_ALLOWED=NO
